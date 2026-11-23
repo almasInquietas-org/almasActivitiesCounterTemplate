@@ -254,3 +254,86 @@ def test_exchange_code_for_token_logs_never_leak_code_or_access_token(monkeypatc
     assert "[OAuth Response]" in caplog.text
     assert "body_length=" in caplog.text
     assert "[OAuth Success]" in caplog.text
+
+
+def test_exchange_code_for_token_rejects_empty_athlete_id(monkeypatch):
+    monkeypatch.setattr(config, "INTERVALS_OAUTH_BASE_URL", "http://localhost:8089")
+
+    for bad_id in ("", "   "):
+        mock_resp = MagicMock()
+        mock_resp.status = 200
+        mock_resp.read.return_value = json.dumps({
+            "access_token": "tok_123",
+            "athlete": {"id": bad_id, "name": "Runner"},
+        }).encode("utf-8")
+        mock_resp.__enter__.return_value = mock_resp
+        mock_resp.__exit__.return_value = None
+
+        with patch("urllib.request.urlopen", return_value=mock_resp):
+            with pytest.raises(OAuthError) as exc_info:
+                exchange_code_for_token("code123")
+            assert "missing id" in str(exc_info.value).lower()
+
+
+def test_registration_signing_key_fails_closed_when_secrets_unset(monkeypatch):
+    from api.intervals_oauth import _get_registration_signing_key
+
+    monkeypatch.setattr(config, "INTERVALS_CLIENT_SECRET", "")
+    monkeypatch.setattr(config, "API_SIGNING_SECRET", "")
+    monkeypatch.setattr(config, "INTERVALS_WEBHOOK_SECRET", "")
+
+    with pytest.raises(RuntimeError):
+        _get_registration_signing_key()
+    with pytest.raises(RuntimeError):
+        generate_name_token("i123")
+    assert verify_name_token("i123", "abc.def") is False
+
+
+def test_name_token_domain_separation_and_colon_in_athlete_id(monkeypatch):
+    import base64
+    import hashlib
+    import hmac
+    import time
+    from api.intervals_oauth import generate_oauth_state
+
+    monkeypatch.setattr(config, "INTERVALS_CLIENT_SECRET", "oauth-secret-key")
+
+    # Colon in athlete_id must round-trip unambiguously
+    tok = generate_name_token("i:123:456", ttl_seconds=60)
+    assert verify_name_token("i:123:456", tok) is True
+    assert verify_name_token("i:123", tok) is False
+
+    # Token signed directly with raw secret (without domain derivation) must be rejected
+    payload_b64 = base64.urlsafe_b64encode(
+        json.dumps({"sub": "i123", "exp": int(time.time()) + 60}, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    ).decode("ascii").rstrip("=")
+    raw_sig = hmac.new(b"oauth-secret-key", payload_b64.encode("ascii"), hashlib.sha256).hexdigest()
+    assert verify_name_token("i123", f"{payload_b64}.{raw_sig}") is False
+
+    # State token signed under state domain must not verify as a name token
+    state_token, _ = generate_oauth_state("club_a")
+    assert verify_name_token("club_a", state_token) is False
+
+
+def test_validate_club_id_and_oauth_state_lifecycle(monkeypatch):
+    from api.intervals_oauth import generate_oauth_state, validate_club_id, verify_oauth_state
+
+    monkeypatch.setattr(config, "INTERVALS_CLIENT_SECRET", "oauth-secret-key")
+
+    assert validate_club_id("  almas_inquietas-2026  ") == "almas_inquietas-2026"
+    for bad_club in ("", "   ", "../evil", "club space", "<script>", "a" * 65):
+        with pytest.raises(ValueError):
+            validate_club_id(bad_club)
+
+    monkeypatch.setattr(config, "ALLOWED_CLUBS", ["almas_inquietas"])
+    assert validate_club_id("almas_inquietas") == "almas_inquietas"
+    with pytest.raises(ValueError):
+        validate_club_id("other_club")
+
+    state_token, nonce = generate_oauth_state("almas_inquietas", ttl_seconds=60)
+    assert verify_oauth_state(state_token) == ("almas_inquietas", nonce)
+    assert verify_oauth_state(state_token + "x") is None
+    assert verify_oauth_state("almas_inquietas") is None
+
+    expired_state, _ = generate_oauth_state("almas_inquietas", ttl_seconds=-10)
+    assert verify_oauth_state(expired_state) is None

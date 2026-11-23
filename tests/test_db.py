@@ -12,14 +12,13 @@ def test_save_and_get_athlete(dynamodb_mock):
     athlete_data = db.save_athlete(
         athlete_id="i12345",
         intervals_username="dani_icu",
-        access_token="token_abc_123",
         club_id="almas_inquietas",
     )
 
     assert athlete_data["athlete_id"] == "i12345"
     assert athlete_data["intervals_username"] == "dani_icu"
     assert athlete_data["name"] == ""
-    assert athlete_data["access_token"] == "token_abc_123"
+    assert "access_token" not in athlete_data
     assert athlete_data["clubs"] == ["almas_inquietas"]
     assert "updated_at" in athlete_data
 
@@ -29,7 +28,7 @@ def test_save_and_get_athlete(dynamodb_mock):
     assert fetched["athlete_id"] == "i12345"
     assert fetched["intervals_username"] == "dani_icu"
     assert fetched["name"] == ""
-    assert fetched["access_token"] == "token_abc_123"
+    assert "access_token" not in fetched
     assert fetched["clubs"] == ["almas_inquietas"]
     assert fetched["updated_at"] == athlete_data["updated_at"]
 
@@ -39,7 +38,6 @@ def test_save_athlete_multi_club_no_duplicates(dynamodb_mock):
     db.save_athlete(
         athlete_id="i12345",
         intervals_username="dani_icu",
-        access_token="token_1",
         club_id="club_a",
     )
 
@@ -47,37 +45,34 @@ def test_save_athlete_multi_club_no_duplicates(dynamodb_mock):
     updated_1 = db.save_athlete(
         athlete_id="i12345",
         intervals_username="dani_icu",
-        access_token="token_1_new",
         club_id="club_a",
     )
     assert updated_1["clubs"] == ["club_a"]
-    assert updated_1["access_token"] == "token_1_new"
+    assert "access_token" not in updated_1
 
     # Register a second club
     updated_2 = db.save_athlete(
         athlete_id="i12345",
         intervals_username="dani_icu_updated",
-        access_token="token_2",
         club_id="club_b",
     )
     assert "club_a" in updated_2["clubs"]
     assert "club_b" in updated_2["clubs"]
     assert len(updated_2["clubs"]) == 2
     assert updated_2["intervals_username"] == "dani_icu_updated"
-    assert updated_2["access_token"] == "token_2"
+    assert "access_token" not in updated_2
 
     # Verify via get_athlete
     fetched = db.get_athlete("i12345")
     assert fetched["clubs"] == updated_2["clubs"]
     assert fetched["intervals_username"] == "dani_icu_updated"
-    assert fetched["access_token"] == "token_2"
+    assert "access_token" not in fetched
 
 
 def test_save_athlete_preserves_existing_name_on_reregister(dynamodb_mock):
     db.save_athlete(
         athlete_id="i12345",
         intervals_username="handle_1",
-        access_token="tok_1",
         club_id="club_1",
     )
     db.update_athlete_name("i12345", "Daniel Fernandez")
@@ -85,7 +80,6 @@ def test_save_athlete_preserves_existing_name_on_reregister(dynamodb_mock):
     reregistered = db.save_athlete(
         athlete_id="i12345",
         intervals_username="handle_1",
-        access_token="tok_2",
         club_id="club_2",
     )
     assert reregistered["name"] == "Daniel Fernandez"
@@ -93,12 +87,49 @@ def test_save_athlete_preserves_existing_name_on_reregister(dynamodb_mock):
     assert reregistered["clubs"] == ["club_1", "club_2"]
 
 
+def test_save_athlete_preserves_extra_attributes_and_strips_legacy_access_token(dynamodb_mock):
+    table = db.get_athletes_table()
+    table.put_item(Item={
+        "athlete_id": "i_legacy",
+        "intervals_username": "old_handle",
+        "athlete_name": "Legacy Display Name",
+        "custom_meta": "keep-me",
+        "access_token": "legacy-plaintext-secret",
+        "clubs": ["club_1"],
+    })
+
+    updated = db.save_athlete(
+        athlete_id="i_legacy",
+        intervals_username="new_handle",
+        club_id="club_2",
+    )
+    assert updated["intervals_username"] == "new_handle"
+    assert updated["clubs"] == ["club_1", "club_2"]
+    assert updated["athlete_name"] == "Legacy Display Name"
+    assert updated["custom_meta"] == "keep-me"
+    assert "access_token" not in updated
+
+    fetched = db.get_athlete("i_legacy")
+    assert fetched["athlete_name"] == "Legacy Display Name"
+    assert fetched["custom_meta"] == "keep-me"
+    assert "access_token" not in fetched
+
+
+def test_save_athlete_empty_athlete_id_raises(dynamodb_mock):
+    for bad_id in ("", "   "):
+        with pytest.raises(ValueError):
+            db.save_athlete(
+                athlete_id=bad_id,
+                intervals_username="handle",
+                club_id="club_1",
+            )
+
+
 def test_save_athlete_empty_club_id(dynamodb_mock):
     # When club_id is empty or None
     result = db.save_athlete(
         athlete_id="i99999",
         intervals_username="Solo Athlete",
-        access_token="tok",
         club_id="",
     )
     assert result["clubs"] == []
@@ -109,14 +140,13 @@ def test_update_athlete_name_success(dynamodb_mock):
     db.save_athlete(
         athlete_id="i55555",
         intervals_username="runner_handle_99",
-        access_token="tok_xyz",
         club_id="almas_inquietas",
     )
     updated = db.update_athlete_name("i55555", "  Laura Martínez  ")
     assert updated is not None
     assert updated["name"] == "Laura Martínez"
     assert updated["intervals_username"] == "runner_handle_99"
-    assert updated["access_token"] == "tok_xyz"
+    assert "access_token" not in updated
     assert updated["clubs"] == ["almas_inquietas"]
 
     fetched = db.get_athlete("i55555")

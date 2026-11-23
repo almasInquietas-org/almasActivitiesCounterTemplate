@@ -85,10 +85,12 @@ aws dynamodb create-table \
 | `RATE_LIMIT_MAX` | `60` | `60` | `60` |
 | `RATE_LIMIT_WINDOW` | `60` | `60` | `60` |
 | `CORS_ALLOWED_ORIGINS` | `""` *(fail closed)* | `https://<pre-frontend-host>.vercel.app` | `https://<prod-frontend-host>.vercel.app` |
+| `ALLOWED_CLUBS` | `""` *(any valid club ID)* | `""` | `<optional-comma-list>` |
 
 > **Notes:**
 > - Set `RATE_LIMIT_MAX=0` or `RATE_LIMIT_WINDOW=0` to explicitly disable in-process rate limiting.
 > - `CORS_ALLOWED_ORIGINS` accepts comma-separated origins (trailing slashes are stripped automatically) or `*`. Leaving it empty fails closed (no `Access-Control-Allow-Origin` header emitted).
+> - `ALLOWED_CLUBS` optionally restricts OAuth registration to a comma-separated list of club IDs matching `^[a-zA-Z0-9_-]{1,64}$`.
 
 ---
 
@@ -142,7 +144,7 @@ python scripts/seed_demo_data.py --env pre --reset
 ```
 
 During the live call:
-1. **Show Club Onboarding (`GET /oauth/callback`):** Click the `PRE` registration link (`.../oauth/authorize?...&state=almas_inquietas`) backed by WireMock to display the styled registration confirmation page.
+1. **Show Club Onboarding (`GET /oauth/start` -> `GET /oauth/callback`):** Open the `PRE` registration entrypoint (`https://<pre-lambda-url>/oauth/start?club=almas_inquietas`), which sets a signed CSRF state cookie and redirects to Intervals.icu / WireMock before returning the styled registration confirmation page.
 2. **Simulate a Real-Time Workout Upload (`POST /webhook`):**
    ```bash
    python scripts/simulate_webhook.py --env pre --athlete "Laura M." --km 15.4 --type Run

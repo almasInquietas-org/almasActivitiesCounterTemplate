@@ -32,48 +32,86 @@ def get_athlete(athlete_id: str) -> dict | None:
 def save_athlete(
     athlete_id: str,
     intervals_username: str,
-    access_token: str,
-    club_id: str,
+    club_id: str = "",
     name: str | None = None,
 ) -> dict:
     """
-    Creates or updates the athlete item in ATHLETES_TABLE_NAME.
+    Atomically creates or updates the athlete item in ATHLETES_TABLE_NAME.
     Deduplicates club_id into the clubs list, preserves any existing custom
-    display name unless explicitly provided, and updates access_token/updated_at.
+    display name unless explicitly provided, preserves unrelated attributes,
+    and ensures plaintext access_token values are never persisted.
     Returns the stored item dictionary.
     """
+    clean_athlete_id = str(athlete_id or "").strip()
+    if not clean_athlete_id:
+        raise ValueError("athlete_id cannot be empty")
+
     table = get_athletes_table()
-    existing = get_athlete(athlete_id)
-
-    if existing and isinstance(existing.get("clubs"), list):
-        clubs = list(existing["clubs"])
-    else:
-        clubs = []
-
     clean_club = (club_id or "").strip()
-    if clean_club and clean_club not in clubs:
-        clubs.append(clean_club)
-
-    if name is not None and name.strip():
-        resolved_name = name.strip()
-    elif existing and str(existing.get("name") or "").strip():
-        resolved_name = str(existing["name"]).strip()
-    else:
-        resolved_name = ""
-
+    clean_name = (name or "").strip() if name is not None else ""
     now_iso = datetime.now(timezone.utc).isoformat()
 
-    item = {
-        "athlete_id": str(athlete_id),
-        "intervals_username": str(intervals_username),
-        "name": resolved_name,
-        "access_token": str(access_token),
-        "clubs": clubs,
-        "updated_at": now_iso,
+    expr_names = {"#n": "name"}
+    expr_values: dict[str, object] = {
+        ":username": str(intervals_username),
+        ":updated_at": now_iso,
     }
+    if clean_name:
+        name_clause = "#n = :name"
+        expr_values[":name"] = clean_name
+    else:
+        name_clause = "#n = if_not_exists(#n, :empty_name)"
+        expr_values[":empty_name"] = ""
 
-    table.put_item(Item=item)
-    return item
+    base_set = f"intervals_username = :username, updated_at = :updated_at, {name_clause}"
+
+    if clean_club:
+        try:
+            response = table.update_item(
+                Key={"athlete_id": clean_athlete_id},
+                UpdateExpression=(
+                    f"SET {base_set}, "
+                    "clubs = list_append(if_not_exists(clubs, :empty_list), :club_list) "
+                    "REMOVE access_token"
+                ),
+                ConditionExpression="attribute_not_exists(clubs) OR NOT contains(clubs, :club)",
+                ExpressionAttributeNames=expr_names,
+                ExpressionAttributeValues={
+                    **expr_values,
+                    ":empty_list": [],
+                    ":club_list": [clean_club],
+                    ":club": clean_club,
+                },
+                ReturnValues="ALL_NEW",
+            )
+            return response.get("Attributes", {})
+        except ClientError as e:
+            if e.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                raise
+
+        response = table.update_item(
+            Key={"athlete_id": clean_athlete_id},
+            UpdateExpression=f"SET {base_set} REMOVE access_token",
+            ExpressionAttributeNames=expr_names,
+            ExpressionAttributeValues=expr_values,
+            ReturnValues="ALL_NEW",
+        )
+        return response.get("Attributes", {})
+
+    response = table.update_item(
+        Key={"athlete_id": clean_athlete_id},
+        UpdateExpression=(
+            f"SET {base_set}, clubs = if_not_exists(clubs, :empty_list) "
+            "REMOVE access_token"
+        ),
+        ExpressionAttributeNames=expr_names,
+        ExpressionAttributeValues={
+            **expr_values,
+            ":empty_list": [],
+        },
+        ReturnValues="ALL_NEW",
+    )
+    return response.get("Attributes", {})
 
 
 def update_athlete_name(athlete_id: str, name: str) -> dict | None:
