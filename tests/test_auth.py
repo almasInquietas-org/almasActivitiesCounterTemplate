@@ -1,18 +1,7 @@
 import hmac
 import hashlib
 import time
-import pytest
 from api import auth, api_config
-
-
-@pytest.fixture(autouse=True)
-def reset_auth_state(monkeypatch):
-    """Ensure clean auth state before each test."""
-    auth.clear_tokens()
-    monkeypatch.setattr(api_config, "API_KEY", "")
-    monkeypatch.setattr(api_config, "API_SIGNING_SECRET", "")
-    monkeypatch.setattr(api_config, "AUTH_TOLERANCE_SECONDS", 300)
-    monkeypatch.setattr(api_config, "TOKEN_TTL_SECONDS", 300)
 
 
 def test_is_auth_disabled_when_keys_empty(monkeypatch):

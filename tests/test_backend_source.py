@@ -1,6 +1,5 @@
 import base64
 import json
-import pytest
 from unittest.mock import patch
 from api import api_config as config
 from api.intervals_oauth import OAuthError

@@ -1,9 +1,6 @@
 name: Seed PRE Demo Data
 
 on:
-  push:
-    branches:
-      - pre
   workflow_dispatch:
     inputs:
       reset:
@@ -20,6 +17,9 @@ jobs:
     name: Update PRE Demo Data
     runs-on: ubuntu-latest
     environment: pre
+    concurrency:
+      group: seed-pre
+      cancel-in-progress: false
 
     steps:
       - name: Checkout repository
@@ -30,10 +30,10 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install AWS SDK (boto3)
+      - name: Install pinned AWS SDK (boto3)
         run: |
           python -m pip install --upgrade pip
-          pip install boto3
+          pip install -r requirements-dev.txt
 
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
@@ -44,7 +44,7 @@ jobs:
 
       - name: Seed PRE demo athletes and past-week activities
         run: |
-          if [ "${{ github.event_name == 'workflow_dispatch' && inputs.reset }}" = "true" ]; then
+          if [ "${{ inputs.reset }}" = "true" ]; then
             python scripts/seed_demo_data.py --env pre --reset
           else
             python scripts/seed_demo_data.py --env pre

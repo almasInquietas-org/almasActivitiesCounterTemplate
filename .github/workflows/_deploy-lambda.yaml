@@ -1,0 +1,80 @@
+name: Reusable Lambda Test & Deploy
+
+on:
+  workflow_call:
+    inputs:
+      env:
+        description: "Target deployment environment (pre or prod)"
+        required: true
+        type: string
+      function_name:
+        description: "AWS Lambda function name"
+        required: true
+        type: string
+      aws_region:
+        description: "AWS region for Lambda deployment"
+        required: false
+        default: "eu-north-1"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-deploy:
+    name: Test & Deploy (${{ inputs.function_name }})
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.env }}
+    concurrency:
+      group: deploy-${{ inputs.env }}
+      cancel-in-progress: false
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Run full test suite before packaging
+        run: pytest tests/ -v
+
+      - name: Package zero-dependency Lambda zip
+        run: |
+          cd api
+          zip -r ../function.zip . -x "*.env*" -x "*__pycache__*" -x "*.pyc"
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ inputs.aws_region }}
+
+      - name: Deploy package to AWS Lambda (${{ inputs.function_name }})
+        run: |
+          aws lambda update-function-code \
+            --function-name "${{ inputs.function_name }}" \
+            --zip-file fileb://function.zip \
+            --publish \
+            --region "${{ inputs.aws_region }}"
+          aws lambda wait function-updated-v2 \
+            --function-name "${{ inputs.function_name }}" \
+            --region "${{ inputs.aws_region }}"
+
+      - name: Smoke test deployed Lambda (OPTIONS /)
+        run: |
+          aws lambda invoke \
+            --function-name "${{ inputs.function_name }}" \
+            --region "${{ inputs.aws_region }}" \
+            --cli-binary-format raw-in-base64-out \
+            --payload '{"rawPath":"/","requestContext":{"http":{"method":"OPTIONS","sourceIp":"127.0.0.1"}}}' \
+            smoke_response.json > invoke_meta.json
+          python -c "import json; meta = json.load(open('invoke_meta.json', encoding='utf-8')); resp = json.load(open('smoke_response.json', encoding='utf-8')); assert 'FunctionError' not in meta, (meta, resp); assert resp.get('statusCode') == 204, resp"

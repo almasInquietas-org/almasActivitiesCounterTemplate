@@ -5,18 +5,19 @@ import boto3
 from moto import mock_aws
 from api import api_config as config, auth, db, rate_limiter
 
-# Ensure dummy credentials and test region are set before any boto3 client initializes
-os.environ["AWS_ACCESS_KEY_ID"] = "testing"
-os.environ["AWS_SECRET_ACCESS_KEY"] = "testing"
-os.environ["AWS_SECURITY_TOKEN"] = "testing"
-os.environ["AWS_SESSION_TOKEN"] = "testing"
-os.environ["AWS_DEFAULT_REGION"] = "eu-north-1"
-os.environ["AWS_REGION"] = "eu-north-1"
-
-# Force DEV table names and test CORS origin before api_config initializes
-os.environ["ATHLETES_TABLE_NAME"] = "ATHLETES_DEV"
-os.environ["ACTIVITIES_TABLE_NAME"] = "ACTIVITIES_DEV"
-os.environ["CORS_ALLOWED_ORIGINS"] = "*"
+# Ensure dummy credentials and test env vars are set before any boto3 client or config initializes
+_DUMMY_AWS_ENV = {
+    "AWS_ACCESS_KEY_ID": "testing",
+    "AWS_SECRET_ACCESS_KEY": "testing",
+    "AWS_SECURITY_TOKEN": "testing",
+    "AWS_SESSION_TOKEN": "testing",
+    "AWS_DEFAULT_REGION": "eu-north-1",
+    "AWS_REGION": "eu-north-1",
+    "ATHLETES_TABLE_NAME": "ATHLETES_DEV",
+    "ACTIVITIES_TABLE_NAME": "ACTIVITIES_DEV",
+    "CORS_ALLOWED_ORIGINS": "*",
+}
+os.environ.update(_DUMMY_AWS_ENV)
 
 
 @pytest.fixture(autouse=True)
@@ -44,18 +45,8 @@ def reset_global_test_state(monkeypatch):
         monkeypatch.setattr(config, field.name, val)
 
 
-@pytest.fixture(scope="session")
-def aws_credentials():
-    """Mocked AWS Credentials for moto."""
-    os.environ["AWS_ACCESS_KEY_ID"] = "testing"
-    os.environ["AWS_SECRET_ACCESS_KEY"] = "testing"
-    os.environ["AWS_SECURITY_TOKEN"] = "testing"
-    os.environ["AWS_SESSION_TOKEN"] = "testing"
-    os.environ["AWS_DEFAULT_REGION"] = "eu-north-1"
-
-
 @pytest.fixture
-def dynamodb_mock(aws_credentials):
+def dynamodb_mock():
     """Provides a mocked DynamoDB resource with ATHLETES and ACTIVITIES tables initialized."""
     db.reset_dynamodb_resource()
     with mock_aws():
