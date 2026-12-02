@@ -337,3 +337,11 @@ def test_validate_club_id_and_oauth_state_lifecycle(monkeypatch):
 
     expired_state, _ = generate_oauth_state("almas_inquietas", ttl_seconds=-10)
     assert verify_oauth_state(expired_state) is None
+
+
+def test_render_callback_html_uses_escaped_config_title(monkeypatch):
+    monkeypatch.setattr(config, "TITLE", "Club <Wave> & Friends")
+    html_out = render_callback_html(success=True, athlete_name="Lucía", club_id="club_a")
+    assert "<title>Registration Successful - Club &lt;Wave&gt; &amp; Friends</title>" in html_out
+    assert '<div class="footer">Club &lt;Wave&gt; &amp; Friends &bull; Intervals.icu Activities Counter</div>' in html_out
+    assert "Almas Inquietas" not in html_out

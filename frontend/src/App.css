@@ -17,21 +17,6 @@
   animation: fadeInUp 0.6s ease both;
 }
 
-.dashboard-header .logo-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-sm);
-  background: linear-gradient(135deg, var(--activum-teal-dark), var(--activum-teal));
-  color: var(--text-on-teal);
-  font-size: 0.75rem;
-  font-weight: 600;
-  letter-spacing: 0.12em;
-  text-transform: uppercase;
-  padding: 6px 14px;
-  border-radius: 100px;
-  margin-bottom: var(--space-md);
-}
-
 .dashboard-header h1 {
   font-family: var(--font-display);
   font-size: clamp(2.2rem, 6vw, 3.6rem);
@@ -46,15 +31,6 @@
   color: var(--text-secondary);
   max-width: 480px;
   margin: 0 auto;
-}
-
-/* ---- Live pulse dot ---- */
-.live-dot {
-  width: 8px;
-  height: 8px;
-  background: #22c55e;
-  border-radius: 50%;
-  animation: pulse-dot 2s ease-in-out infinite;
 }
 
 /* ---- Counter Section ---- */
@@ -182,6 +158,7 @@
 }
 
 .athlete-list {
+  list-style: none;
   display: flex;
   flex-direction: column;
   gap: var(--space-sm);
@@ -594,14 +571,4 @@
 .checkpoint-marker.achieved .checkpoint-flag {
   filter: hue-rotate(120deg) saturate(1.3) brightness(0.95);
 }
-
-/* 
-  If the base image is GREEN:
-  Turn it RED (hue-rotate 240deg) when NOT achieved (pending).
-  (Uncomment if your original flag image is green)
-  
-  .checkpoint-marker:not(.achieved) .checkpoint-flag {
-    filter: hue-rotate(240deg) saturate(1.3) brightness(0.95);
-  }
-*/
 

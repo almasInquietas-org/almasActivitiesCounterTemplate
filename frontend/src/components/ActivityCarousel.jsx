@@ -7,6 +7,8 @@ import ActivityCard from './ActivityCard.jsx';
  */
 function ActivityCarousel({ activities }) {
   const safeActivities = Array.isArray(activities) ? activities : [];
+  const activitiesCountLabel =
+    safeActivities.length === 1 ? '1 actividad' : `${safeActivities.length} actividades`;
 
   if (safeActivities.length === 0) {
     return (
@@ -33,7 +35,7 @@ function ActivityCarousel({ activities }) {
           fontWeight: 400,
           color: 'var(--text-muted)',
         }}>
-          {safeActivities.length} actividades
+          {activitiesCountLabel}
         </span>
       </div>
 

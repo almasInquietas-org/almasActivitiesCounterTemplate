@@ -12,4 +12,15 @@ post {
 
 headers {
   Content-Type: application/json
+  x-api-key: {{apiKey}}
+  x-timestamp: {{authTimestamp}}
+  x-nonce: {{authNonce}}
+  x-signature: {{authSignature}}
+}
+
+docs {
+  Requires HMAC-SHA256 authentication headers when API_KEY and API_SIGNING_SECRET are enabled:
+  - x-timestamp: Unix timestamp in seconds (within AUTH_TOLERANCE_SECONDS)
+  - x-nonce: Unique single-use request nonce
+  - x-signature: hex HMAC-SHA256 of "{x-timestamp}.{x-nonce}" signed with API_SIGNING_SECRET
 }

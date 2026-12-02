@@ -14,7 +14,7 @@ import {
 // Query param helper — reads ?view= from the URL
 // Valid values: 'counter' | 'ranking' | 'activities' | undefined (show all)
 // ---------------------------------------------------------------------------
-function useViewParam() {
+function getViewParam() {
   const params = new URLSearchParams(window.location.search);
   const raw = params.get('view')?.toLowerCase();
   if (raw === 'counter' || raw === 'ranking' || raw === 'activities') return raw;
@@ -74,7 +74,10 @@ function CounterSection({ totalKm, goalKm, totalActivities, checkpoints = [] }) 
   const safeTotalActivities = Math.max(0, Math.trunc(toFiniteNumber(totalActivities, 0)));
   const hasGoal = typeof goalKm === 'number' && Number.isFinite(goalKm) && goalKm > 0;
   const percentage = hasGoal ? computeProgressPercentage(safeTotalKm, goalKm) : null;
+  const roundedPercentage = hasGoal ? Math.round(percentage) : null;
   const normalizedCheckpoints = hasGoal ? normalizeCheckpoints(checkpoints, goalKm) : [];
+  const activitiesLabel =
+    safeTotalActivities === 1 ? '1 actividad registrada' : `${safeTotalActivities} actividades registradas`;
 
   return (
     <div className="glass-card counter-section">
@@ -96,7 +99,8 @@ function CounterSection({ totalKm, goalKm, totalActivities, checkpoints = [] }) 
           <div
             className="progress-track"
             role="progressbar"
-            aria-valuenow={percentage}
+            aria-label="Progreso hacia la meta"
+            aria-valuenow={roundedPercentage}
             aria-valuemin={0}
             aria-valuemax={100}
           >
@@ -128,13 +132,13 @@ function CounterSection({ totalKm, goalKm, totalActivities, checkpoints = [] }) 
             Progreso: <strong>{percentage.toFixed(1)}%</strong>
             {' '}·{' '}
             <span style={{ color: 'var(--text-muted)' }}>
-              {safeTotalActivities} actividades registradas
+              {activitiesLabel}
             </span>
           </p>
         </div>
       ) : (
         <p className="counter-activities-note">
-          {safeTotalActivities} actividades registradas
+          {activitiesLabel}
         </p>
       )}
     </div>
@@ -167,14 +171,14 @@ function LeaderboardSection({ topAthletes }) {
           Aún no hay atletas registrados.
         </p>
       ) : (
-        <div className="athlete-list">
+        <ol className="athlete-list" role="list">
           {athletes.map((athlete, index) => {
             const rank = index + 1;
             const medal = getMedal(rank);
             const currentKm = toFiniteNumber(athlete?.currentKm, 0);
             const lastIncrement = toFiniteNumber(athlete?.lastIncrement, 0);
             return (
-              <div
+              <li
                 key={athlete?.athlete_id || `${athlete?.athlete_name || 'athlete'}-${rank}`}
                 className={`athlete-row ${rank <= 3 ? `top-${rank}` : ''}`}
                 id={`athlete-row-${rank}`}
@@ -201,10 +205,10 @@ function LeaderboardSection({ topAthletes }) {
                   </span>
                   <span className="athlete-km-unit">km</span>
                 </div>
-              </div>
+              </li>
             );
           })}
-        </div>
+        </ol>
       )}
     </div>
   );
@@ -221,7 +225,7 @@ function App() {
 
   // Read view once on mount — no need to re-read on navigation since the
   // page doesn't do client-side routing.
-  const view = useViewParam();
+  const view = getViewParam();
   const shellClassName = view ? `dashboard-shell view-${view}` : 'dashboard-shell';
 
   // Derive which sections are visible
