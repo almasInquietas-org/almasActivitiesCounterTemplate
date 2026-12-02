@@ -3,9 +3,12 @@ db.py - DynamoDB Data Access Layer for ATHLETES and ACTIVITIES tables.
 """
 from datetime import datetime, timezone
 from decimal import Decimal
+import math
+from typing import Any
 import boto3
 from botocore.exceptions import ClientError
 from api import api_config as config
+from api.utils import normalize_utc_timestamp
 
 
 def get_dynamodb_resource():
@@ -167,6 +170,74 @@ def get_activities_table():
     return dynamodb.Table(config.ACTIVITIES_TABLE_NAME)
 
 
+def _parse_non_negative_decimal(
+    raw_value: Any,
+    field_name: str,
+    *,
+    scale: float = 1.0,
+    default: Decimal = Decimal("0"),
+) -> Decimal:
+    """Parse a finite, non-negative numeric value into a 2-decimal Decimal."""
+    if raw_value is None:
+        return default
+    if isinstance(raw_value, bool):
+        raise ValueError(f"Invalid boolean value for '{field_name}'")
+    try:
+        if isinstance(raw_value, str):
+            cleaned = raw_value.strip()
+            if not cleaned:
+                return default
+            numeric = float(cleaned)
+        elif isinstance(raw_value, (int, float, Decimal)):
+            numeric = float(raw_value)
+        else:
+            raise ValueError(f"Invalid type for '{field_name}'")
+    except (ValueError, TypeError) as err:
+        raise ValueError(f"Invalid numeric value for '{field_name}'") from err
+
+    if not math.isfinite(numeric) or numeric < 0:
+        raise ValueError(f"'{field_name}' must be finite and non-negative")
+
+    return Decimal(str(round(numeric / scale, 2)))
+
+
+def _parse_non_negative_int(
+    raw_value: Any,
+    field_name: str,
+    *,
+    default: int = 0,
+) -> int:
+    """Parse a finite, non-negative integer value without accepting floats or booleans."""
+    if raw_value is None:
+        return default
+    if isinstance(raw_value, bool):
+        raise ValueError(f"Invalid boolean value for '{field_name}'")
+    if isinstance(raw_value, int):
+        value = raw_value
+    elif isinstance(raw_value, float):
+        if not math.isfinite(raw_value) or not raw_value.is_integer():
+            raise ValueError(f"'{field_name}' must be an integer")
+        value = int(raw_value)
+    elif isinstance(raw_value, Decimal):
+        if not raw_value.is_finite() or raw_value % 1 != 0:
+            raise ValueError(f"'{field_name}' must be an integer")
+        value = int(raw_value)
+    elif isinstance(raw_value, str):
+        cleaned = raw_value.strip()
+        if not cleaned:
+            return default
+        try:
+            value = int(cleaned)
+        except ValueError as err:
+            raise ValueError(f"Invalid integer value for '{field_name}'") from err
+    else:
+        raise ValueError(f"Invalid type for '{field_name}'")
+
+    if value < 0:
+        raise ValueError(f"'{field_name}' must be non-negative")
+    return value
+
+
 def save_activity(
     activity: dict,
     athlete_id: str,
@@ -186,30 +257,35 @@ def save_activity(
     activity_id = str(raw_id).strip()
 
     # Convert distance to km (Intervals.icu reports meters in 'distance')
-    if "distance_km" in activity:
-        dist_km = Decimal(str(round(float(activity["distance_km"]), 2)))
-    elif "distance" in activity and activity["distance"] is not None:
-        dist_meters = float(activity["distance"])
-        dist_km = Decimal(str(round(dist_meters / 1000.0, 2)))
+    if activity.get("distance_km") is not None:
+        dist_km = _parse_non_negative_decimal(
+            activity.get("distance_km"),
+            "distance_km",
+            default=Decimal("0.00"),
+        )
+    elif activity.get("distance") is not None:
+        dist_km = _parse_non_negative_decimal(
+            activity.get("distance"),
+            "distance",
+            scale=1000.0,
+            default=Decimal("0.00"),
+        )
     else:
         dist_km = Decimal("0.00")
 
-    elevation = activity.get("total_elevation_gain")
-    if elevation is not None:
-        elevation_gain = Decimal(str(round(float(elevation), 2)))
-    else:
-        elevation_gain = Decimal("0")
+    elevation_gain = _parse_non_negative_decimal(
+        activity.get("total_elevation_gain"),
+        "total_elevation_gain",
+        default=Decimal("0"),
+    )
 
     moving_time = activity.get("moving_time_seconds")
     if moving_time is None:
-        moving_time = activity.get("moving_time", 0)
-    moving_time_int = int(moving_time or 0)
+        moving_time = activity.get("moving_time")
+    moving_time_int = _parse_non_negative_int(moving_time, "moving_time", default=0)
 
-    start_date = (
-        activity.get("start_date_local")
-        or activity.get("start_date")
-        or ""
-    )
+    raw_start_date = activity.get("start_date") or activity.get("start_date_local") or ""
+    start_date = normalize_utc_timestamp(raw_start_date)
 
     title = activity.get("title") or activity.get("name") or ""
     act_type = activity.get("type") or ""
@@ -226,7 +302,7 @@ def save_activity(
         "distance_km": dist_km,
         "moving_time_seconds": moving_time_int,
         "total_elevation_gain": elevation_gain,
-        "start_date": str(start_date),
+        "start_date": start_date,
     }
 
     try:

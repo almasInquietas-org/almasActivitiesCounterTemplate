@@ -4,6 +4,7 @@ services.py - Business logic and dashboard data aggregation.
 from decimal import Decimal
 from api import api_config as config
 from api.db import get_all_activities
+from api.utils import normalize_utc_timestamp
 
 
 def _matches_filters(
@@ -37,11 +38,12 @@ def _matches_filters(
         if title_filter in title:
             return False
 
-    # 4. Start date filter (string ISO prefix comparison, e.g. '2026-10-01' <= '2026-10-24T06:30:00')
-    start_date_filter = (config.START_DATE or "").strip()
-    if start_date_filter:
-        act_date = str(activity.get("start_date") or "")
-        if act_date and act_date < start_date_filter:
+    # 4. Start date filter (canonical UTC comparison; undated activities are excluded)
+    raw_start_filter = (config.START_DATE or "").strip()
+    if raw_start_filter:
+        start_date_filter = normalize_utc_timestamp(raw_start_filter) or raw_start_filter
+        act_date = normalize_utc_timestamp(activity.get("start_date") or "")
+        if not act_date or act_date < start_date_filter:
             return False
 
     return True
@@ -76,17 +78,19 @@ def build_dashboard_data(club_filter: str | None = None) -> dict:
 
         # Athlete identification: primary key is athlete_id
         athlete_id = str(act.get("athlete_id") or act.get("athlete") or "unknown")
-        athlete_name = str(act.get("athlete") or "Unknown")
-        start_date = str(act.get("start_date") or "")
+        athlete_name = str(act.get("athlete") or "").strip()
+        start_date = normalize_utc_timestamp(act.get("start_date") or "")
+        activity_id = str(act.get("activity_id") or act.get("id") or "")
 
         if athlete_id not in athletes_stats:
             athletes_stats[athlete_id] = {
-                "athlete_name": athlete_name,
                 "currentKm": 0.0,
                 "activities": [],
             }
         athletes_stats[athlete_id]["currentKm"] += dist_km
         athletes_stats[athlete_id]["activities"].append({
+            "activity_id": activity_id,
+            "athlete_name": athlete_name,
             "distance_km": dist_km,
             "start_date": start_date,
         })
@@ -97,9 +101,9 @@ def build_dashboard_data(club_filter: str | None = None) -> dict:
             moving_time = act.get("moving_time", 0)
 
         normalized_activities.append({
-            "id": str(act.get("activity_id") or act.get("id") or ""),
+            "id": activity_id,
             "title": str(act.get("title") or ""),
-            "athlete": athlete_name,
+            "athlete": athlete_name or "Unknown",
             "type": str(act.get("type") or ""),
             "sport_type": str(act.get("sport_type") or act.get("type") or ""),
             "distance_km": dist_km,
@@ -112,17 +116,21 @@ def build_dashboard_data(club_filter: str | None = None) -> dict:
     # Compute top_athletes
     top_athletes = []
     for ath_id, stat in athletes_stats.items():
-        # Find the activity with highest start_date to determine lastIncrement
+        # Deterministically pick lastIncrement and athlete_name from most recent activity
         sorted_user_acts = sorted(
             stat["activities"],
-            key=lambda a: a["start_date"],
+            key=lambda a: (a["start_date"], a["activity_id"]),
             reverse=True,
         )
         last_increment = sorted_user_acts[0]["distance_km"] if sorted_user_acts else 0.0
+        resolved_name = next(
+            (a["athlete_name"] for a in sorted_user_acts if a["athlete_name"] and a["athlete_name"] != "Unknown"),
+            "Unknown",
+        )
 
         top_athletes.append({
             "athlete_id": ath_id,
-            "athlete_name": stat["athlete_name"],
+            "athlete_name": resolved_name,
             "currentKm": round(stat["currentKm"], 2),
             "lastIncrement": round(last_increment, 2),
         })

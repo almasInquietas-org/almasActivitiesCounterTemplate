@@ -1228,3 +1228,75 @@ def test_oauth_name_rejects_invalid_club_id(dynamodb_mock, monkeypatch):
     )
     assert res["statusCode"] == 400
     assert "Invalid club identifier" in res["body"]
+
+
+def test_webhook_mixed_valid_and_malformed_events_and_missing_athlete_id(dynamodb_mock, monkeypatch):
+    from api.backend_source import process_activities
+    from api.db import save_athlete, get_all_activities
+
+    monkeypatch.setattr(config, "INTERVALS_WEBHOOK_SECRET", "test-secret")
+    save_athlete("i_mix_1", "mix_handle", "almas_inquietas", name="Mix Runner")
+
+    payload = {
+        "secret": "test-secret",
+        "events": [
+            # 1. Valid event before malformed ones
+            {
+                "athlete_id": "i_mix_1",
+                "type": "ACTIVITY_UPLOADED",
+                "activity": {"id": "mix_ok_1", "distance": 5000, "name": "Ok 1", "type": "Run"},
+            },
+            # 2. Missing / blank athlete_id -> must NOT increment processed
+            {
+                "athlete_id": "   ",
+                "type": "ACTIVITY_UPLOADED",
+                "activity": {"id": "mix_no_ath", "distance": 5000},
+            },
+            # 3. Malformed distance
+            {
+                "athlete_id": "i_mix_1",
+                "type": "ACTIVITY_UPLOADED",
+                "activity": {"id": "mix_bad_dist", "distance": "bad"},
+            },
+            # 4. Negative distance
+            {
+                "athlete_id": "i_mix_1",
+                "type": "ACTIVITY_UPLOADED",
+                "activity": {"id": "mix_neg_dist", "distance": -100},
+            },
+            # 5. NaN elevation
+            {
+                "athlete_id": "i_mix_1",
+                "type": "ACTIVITY_UPLOADED",
+                "activity": {"id": "mix_nan_elev", "distance": 1000, "total_elevation_gain": "NaN"},
+            },
+            # 6. Fractional moving_time
+            {
+                "athlete_id": "i_mix_1",
+                "type": "ACTIVITY_UPLOADED",
+                "activity": {"id": "mix_bad_time", "distance": 1000, "moving_time": "12.5"},
+            },
+            # 7. Valid event after malformed ones -> must still be saved
+            {
+                "athlete_id": "i_mix_1",
+                "type": "ACTIVITY_UPLOADED",
+                "activity": {"id": "mix_ok_2", "distance": 10000, "name": "Ok 2", "type": "Run"},
+            },
+        ],
+    }
+
+    response = process_activities(
+        make_v2_event(method="POST", raw_path="/webhook", body=json.dumps(payload)),
+        None,
+    )
+    assert response["statusCode"] == 200
+    body = json.loads(response["body"])
+    assert body == {
+        "status": "ok",
+        "processed": 6,
+        "saved": 2,
+        "errors": 4,
+    }
+
+    stored_ids = {act["activity_id"] for act in get_all_activities()}
+    assert stored_ids == {"mix_ok_1", "mix_ok_2"}
