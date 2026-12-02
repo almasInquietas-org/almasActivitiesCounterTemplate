@@ -39,6 +39,13 @@ def make_v2_event(method="GET", raw_path="/", query_params=None, headers=None, b
     }
 
 
+def make_oauth_state_and_cookie(club_id: str = "default") -> tuple[str, str]:
+    from api.intervals_oauth import generate_oauth_state
+
+    state_token, nonce = generate_oauth_state(club_id)
+    return state_token, f"oauth_state={nonce}"
+
+
 def test_parse_event_v1():
     from api.backend_source import _parse_event
     event = make_v1_event(
@@ -79,14 +86,18 @@ def test_parse_event_v2_and_base64():
     assert parsed["body"] == "hello world"
 
 
-def test_oauth_callback_success(dynamodb_mock):
+def test_oauth_callback_success(dynamodb_mock, monkeypatch):
     from api.backend_source import process_activities
     from api.db import get_athlete
+
+    monkeypatch.setattr(config, "INTERVALS_CLIENT_SECRET", "test-oauth-secret")
+    state_token, cookie_hdr = make_oauth_state_and_cookie("test_club")
 
     event = make_v2_event(
         method="GET",
         raw_path="/oauth/callback",
-        query_params={"code": "mock_code_123", "state": "test_club"}
+        query_params={"code": "mock_code_123", "state": state_token},
+        headers={"Cookie": cookie_hdr},
     )
 
     with patch("api.backend_source.intervals_oauth.exchange_code_for_token") as mock_exchange:
@@ -99,30 +110,34 @@ def test_oauth_callback_success(dynamodb_mock):
 
     assert response["statusCode"] == 200
     assert response["headers"]["Content-Type"] == "text/html; charset=utf-8"
+    assert "Max-Age=0" in response["headers"].get("Set-Cookie", "")
     assert "Registration Successful" in response["body"]
     assert "test_icu_handle" in response["body"]
     assert "test_club" in response["body"]
     assert '<form method="POST" action="/oauth/name"' in response["body"]
 
-    # Verify athlete was saved in DynamoDB with intervals_username and empty name initially
+    # Verify athlete was saved in DynamoDB without plaintext access_token
     athlete = get_athlete("i99999")
     assert athlete is not None
     assert athlete["athlete_id"] == "i99999"
     assert athlete["intervals_username"] == "test_icu_handle"
     assert athlete["name"] == ""
-    assert athlete["access_token"] == "token_abc_xyz"
+    assert "access_token" not in athlete
     assert athlete["clubs"] == ["test_club"]
 
 
-def test_oauth_callback_default_club(dynamodb_mock):
+def test_oauth_callback_default_club(dynamodb_mock, monkeypatch):
     from api.backend_source import process_activities
     from api.db import get_athlete
 
-    # state missing -> defaults to 'default'
+    monkeypatch.setattr(config, "INTERVALS_CLIENT_SECRET", "test-oauth-secret")
+    state_token, cookie_hdr = make_oauth_state_and_cookie("default")
+
     event = make_v1_event(
         http_method="GET",
         path="/oauth/callback",
-        query_params={"code": "mock_code_456"}
+        query_params={"code": "mock_code_456", "state": state_token},
+        headers={"Cookie": cookie_hdr},
     )
 
     with patch("api.backend_source.intervals_oauth.exchange_code_for_token") as mock_exchange:
@@ -143,6 +158,7 @@ def test_oauth_callback_default_club(dynamodb_mock):
     assert athlete is not None
     assert athlete["intervals_username"] == "default_runner_handle"
     assert athlete["name"] == ""
+    assert "access_token" not in athlete
     assert athlete["clubs"] == ["default"]
 
 
@@ -175,13 +191,17 @@ def test_oauth_callback_access_denied():
     assert "Access was denied" in response["body"]
 
 
-def test_oauth_callback_token_exchange_error():
+def test_oauth_callback_token_exchange_error(monkeypatch):
     from api.backend_source import process_activities
+
+    monkeypatch.setattr(config, "INTERVALS_CLIENT_SECRET", "test-oauth-secret")
+    state_token, cookie_hdr = make_oauth_state_and_cookie("some_club")
 
     event = make_v2_event(
         method="GET",
         raw_path="/oauth/callback",
-        query_params={"code": "bad_code", "state": "some_club"}
+        query_params={"code": "bad_code", "state": state_token},
+        headers={"Cookie": cookie_hdr},
     )
 
     with patch("api.backend_source.intervals_oauth.exchange_code_for_token") as mock_exchange:
@@ -196,13 +216,14 @@ def test_oauth_callback_token_exchange_error():
 
 # --- POST /oauth/name Tests ---
 
-def test_oauth_name_form_submission_base64_success(dynamodb_mock):
+def test_oauth_name_form_submission_base64_success(dynamodb_mock, monkeypatch):
     import urllib.parse
     from api.backend_source import process_activities
     from api.db import get_athlete, save_athlete
     from api.intervals_oauth import generate_name_token
 
-    save_athlete("i99999", "icu_unique_handle", "tok_abc", "test_club")
+    monkeypatch.setattr(config, "INTERVALS_CLIENT_SECRET", "test-oauth-secret")
+    save_athlete("i99999", "icu_unique_handle", "test_club")
     token = generate_name_token("i99999")
 
     form_body = urllib.parse.urlencode({
@@ -232,12 +253,13 @@ def test_oauth_name_form_submission_base64_success(dynamodb_mock):
     assert athlete["name"] == "Daniel Fernández"
 
 
-def test_oauth_name_json_submission_success(dynamodb_mock):
+def test_oauth_name_json_submission_success(dynamodb_mock, monkeypatch):
     from api.backend_source import process_activities
     from api.db import get_athlete, save_athlete
     from api.intervals_oauth import generate_name_token
 
-    save_athlete("i88888", "icu_json_handle", "tok_json", "club_json")
+    monkeypatch.setattr(config, "INTERVALS_CLIENT_SECRET", "test-oauth-secret")
+    save_athlete("i88888", "icu_json_handle", "club_json")
     token = generate_name_token("i88888")
 
     event = make_v2_event(
@@ -260,13 +282,14 @@ def test_oauth_name_json_submission_success(dynamodb_mock):
     assert athlete["name"] == "Lucía Martínez"
 
 
-def test_oauth_name_empty_or_too_long_returns_400_with_form(dynamodb_mock):
+def test_oauth_name_empty_or_too_long_returns_400_with_form(dynamodb_mock, monkeypatch):
     import urllib.parse
     from api.backend_source import process_activities
     from api.db import save_athlete
     from api.intervals_oauth import generate_name_token
 
-    save_athlete("i77777", "icu_handle", "tok", "club_a")
+    monkeypatch.setattr(config, "INTERVALS_CLIENT_SECRET", "test-oauth-secret")
+    save_athlete("i77777", "icu_handle", "club_a")
     token = generate_name_token("i77777")
 
     for bad_name in ["   ", "A" * 81]:
@@ -288,13 +311,14 @@ def test_oauth_name_empty_or_too_long_returns_400_with_form(dynamodb_mock):
         assert "1 to 80 characters" in response["body"]
 
 
-def test_oauth_name_invalid_or_expired_token_returns_403(dynamodb_mock):
+def test_oauth_name_invalid_or_expired_token_returns_403(dynamodb_mock, monkeypatch):
     import urllib.parse
     from api.backend_source import process_activities
     from api.db import get_athlete, save_athlete
     from api.intervals_oauth import generate_name_token
 
-    save_athlete("i66666", "icu_handle", "tok", "club_a")
+    monkeypatch.setattr(config, "INTERVALS_CLIENT_SECRET", "test-oauth-secret")
+    save_athlete("i66666", "icu_handle", "club_a")
 
     for bad_token in ["invalid.token", generate_name_token("i66666", ttl_seconds=-5)]:
         form_body = urllib.parse.urlencode({
@@ -373,7 +397,7 @@ def test_webhook_valid_ingestion(dynamodb_mock, monkeypatch):
     monkeypatch.setattr(config, "INTERVALS_WEBHOOK_SECRET", "test-secret")
 
     # Pre-register athlete with intervals_username and custom name
-    save_athlete("i2049151", "dani_icu_handle", "tok_xyz", "almas_inquietas", name="Daniel Fernandez")
+    save_athlete("i2049151", "dani_icu_handle", "almas_inquietas", name="Daniel Fernandez")
 
     payload = {
         "secret": "test-secret",
@@ -423,7 +447,7 @@ def test_webhook_idempotency_duplicate_activity(dynamodb_mock, monkeypatch):
     from api.db import save_athlete, get_all_activities
     monkeypatch.setattr(config, "INTERVALS_WEBHOOK_SECRET", "test-secret")
 
-    save_athlete("i2049151", "dani_icu", "tok_xyz", "almas_inquietas", name="Daniel Fernandez")
+    save_athlete("i2049151", "dani_icu", "almas_inquietas", name="Daniel Fernandez")
 
     payload = {
         "secret": "test-secret",
@@ -468,7 +492,7 @@ def test_webhook_unknown_athlete_and_non_activity_event(dynamodb_mock, monkeypat
     from api.db import save_athlete, get_all_activities
     monkeypatch.setattr(config, "INTERVALS_WEBHOOK_SECRET", "test-secret")
 
-    save_athlete("i100", "known_handle", "tok", "club1", name="Known Athlete")
+    save_athlete("i100", "known_handle", "club1", name="Known Athlete")
 
     payload = {
         "secret": "test-secret",
@@ -524,15 +548,18 @@ def test_e2e_flow_callback_webhook_and_dashboard(dynamodb_mock, monkeypatch):
     from api.db import get_athlete
 
     monkeypatch.setattr(config, "INTERVALS_WEBHOOK_SECRET", "webhook-sec")
+    monkeypatch.setattr(config, "INTERVALS_CLIENT_SECRET", "test-oauth-secret")
     # Passthrough auth for GET / to verify dashboard aggregation
     monkeypatch.setattr(config, "API_KEY", "")
     monkeypatch.setattr(config, "API_SIGNING_SECRET", "")
 
     # Step 1: OAuth Callback
+    state_token, cookie_hdr = make_oauth_state_and_cookie("ciclistas_valencia")
     cb_event = make_v2_event(
         method="GET",
         raw_path="/oauth/callback",
-        query_params={"code": "auth_code_789", "state": "ciclistas_valencia"}
+        query_params={"code": "auth_code_789", "state": state_token},
+        headers={"Cookie": cookie_hdr},
     )
     with patch("api.backend_source.intervals_oauth.exchange_code_for_token") as mock_exchange:
         mock_exchange.return_value = {
@@ -613,13 +640,16 @@ def test_e2e_flow_fallback_to_intervals_username_when_name_skipped(dynamodb_mock
     """If an athlete does not submit the name form, webhook falls back to intervals_username."""
     from api.backend_source import process_activities
     monkeypatch.setattr(config, "INTERVALS_WEBHOOK_SECRET", "webhook-sec")
+    monkeypatch.setattr(config, "INTERVALS_CLIENT_SECRET", "test-oauth-secret")
     monkeypatch.setattr(config, "API_KEY", "")
     monkeypatch.setattr(config, "API_SIGNING_SECRET", "")
 
+    state_token, cookie_hdr = make_oauth_state_and_cookie("ciclistas_valencia")
     cb_event = make_v2_event(
         method="GET",
         raw_path="/oauth/callback",
-        query_params={"code": "auth_code_skip", "state": "ciclistas_valencia"}
+        query_params={"code": "auth_code_skip", "state": state_token},
+        headers={"Cookie": cookie_hdr},
     )
     with patch("api.backend_source.intervals_oauth.exchange_code_for_token") as mock_exchange:
         mock_exchange.return_value = {
@@ -765,12 +795,14 @@ def test_logs_redact_secrets_and_omit_bodies(dynamodb_mock, monkeypatch, caplog)
     monkeypatch.setattr(config, "AUTH_TOLERANCE_SECONDS", 300)
     monkeypatch.setattr(config, "TOKEN_TTL_SECONDS", 300)
 
+    state_token, cookie_hdr = make_oauth_state_and_cookie("club_redact")
     with caplog.at_level(logging.INFO):
         # 1. GET /oauth/callback
         cb_event = make_v2_event(
             method="GET",
             raw_path="/oauth/callback",
-            query_params={"code": "sentinel-oauth-code-999", "state": "club_redact"},
+            query_params={"code": "sentinel-oauth-code-999", "state": state_token},
+            headers={"Cookie": cookie_hdr},
         )
         with patch("api.backend_source.intervals_oauth.exchange_code_for_token") as mock_exchange:
             mock_exchange.return_value = {
@@ -869,6 +901,7 @@ def test_logs_redact_secrets_and_omit_bodies(dynamodb_mock, monkeypatch, caplog)
         form_token,
         "sentinel-signing-secret-999",
         "sentinel-oauth-client-secret-999",
+        state_token,
         "Secret Run",
         "top_athletes",
     ):
@@ -889,6 +922,7 @@ def test_http_500_sanitizes_internal_exception_details(dynamodb_mock, monkeypatc
 
     sentinel = "AccessDeniedException: arn:aws:dynamodb:eu-north-1:123456789012:table/ATHLETES_PROD"
     monkeypatch.setattr(config, "INTERVALS_CLIENT_SECRET", "test-oauth-secret")
+    state_token, cookie_hdr = make_oauth_state_and_cookie("club1")
 
     with caplog.at_level(logging.ERROR):
         # 1. GET / unhandled error
@@ -903,7 +937,12 @@ def test_http_500_sanitizes_internal_exception_details(dynamodb_mock, monkeypatc
         # 2. GET /oauth/callback unexpected token exchange error
         with patch("api.backend_source.intervals_oauth.exchange_code_for_token", side_effect=RuntimeError(sentinel)):
             res_cb_tok = process_activities(
-                make_v2_event(method="GET", raw_path="/oauth/callback", query_params={"code": "abc"}),
+                make_v2_event(
+                    method="GET",
+                    raw_path="/oauth/callback",
+                    query_params={"code": "abc", "state": state_token},
+                    headers={"Cookie": cookie_hdr},
+                ),
                 None,
             )
         assert res_cb_tok["statusCode"] == 500
@@ -915,14 +954,19 @@ def test_http_500_sanitizes_internal_exception_details(dynamodb_mock, monkeypatc
             return_value={"access_token": "tok", "athlete_id": "i1", "intervals_username": "u1"},
         ), patch("api.backend_source.db.save_athlete", side_effect=RuntimeError(sentinel)):
             res_cb_db = process_activities(
-                make_v2_event(method="GET", raw_path="/oauth/callback", query_params={"code": "abc"}),
+                make_v2_event(
+                    method="GET",
+                    raw_path="/oauth/callback",
+                    query_params={"code": "abc", "state": state_token},
+                    headers={"Cookie": cookie_hdr},
+                ),
                 None,
             )
         assert res_cb_db["statusCode"] == 500
         assert sentinel not in res_cb_db["body"]
 
         # 4. POST /oauth/name DB error
-        save_athlete("i_err_1", "err_handle", "tok", "club1")
+        save_athlete("i_err_1", "err_handle", "club1")
         name_token = generate_name_token("i_err_1")
         with patch("api.backend_source.db.update_athlete_name", side_effect=RuntimeError(sentinel)):
             res_name = process_activities(
@@ -1049,3 +1093,138 @@ def test_parse_event_none_header_and_invalid_base64():
         None,
     )
     assert bad_utf8_res["statusCode"] == 400
+
+
+def test_oauth_start_and_csrf_end_to_end(dynamodb_mock, monkeypatch):
+    import urllib.parse
+    from api.backend_source import process_activities
+    from api.db import get_athlete
+
+    monkeypatch.setattr(config, "INTERVALS_CLIENT_ID", "client-123")
+    monkeypatch.setattr(config, "INTERVALS_CLIENT_SECRET", "oauth-secret-123")
+    monkeypatch.setattr(config, "INTERVALS_OAUTH_BASE_URL", "https://intervals.icu")
+    monkeypatch.setattr(config, "ALLOWED_CLUBS", ["almas_inquietas"])
+
+    # 1. Invalid or disallowed club returns 400
+    for bad_club in ("../evil", "unlisted_club"):
+        bad_start = process_activities(
+            make_v2_event(
+                method="GET",
+                raw_path="/oauth/start",
+                query_params={"club": bad_club},
+                headers={"Host": "api.example.com"},
+            ),
+            None,
+        )
+        assert bad_start["statusCode"] == 400
+
+    # 2. Valid GET /oauth/start redirects with signed state and HttpOnly cookie
+    start_res = process_activities(
+        make_v2_event(
+            method="GET",
+            raw_path="/oauth/start",
+            query_params={"club": "almas_inquietas"},
+            headers={"Host": "api.example.com", "X-Forwarded-Proto": "https"},
+        ),
+        None,
+    )
+    assert start_res["statusCode"] == 302
+    assert start_res["headers"]["Cache-Control"] == "no-store"
+    set_cookie = start_res["headers"]["Set-Cookie"]
+    assert "oauth_state=" in set_cookie
+    assert "HttpOnly" in set_cookie
+    assert "SameSite=Lax" in set_cookie
+    assert "Secure" in set_cookie
+
+    location = start_res["headers"]["Location"]
+    parsed_loc = urllib.parse.urlparse(location)
+    loc_qs = urllib.parse.parse_qs(parsed_loc.query)
+    assert parsed_loc.netloc == "intervals.icu"
+    assert parsed_loc.path == "/oauth/authorize"
+    assert loc_qs["client_id"] == ["client-123"]
+    assert loc_qs["redirect_uri"] == ["https://api.example.com/oauth/callback"]
+    signed_state = loc_qs["state"][0]
+    cookie_pair = set_cookie.split(";", 1)[0]
+
+    # 3. Complete callback using exact signed state + cookie from /oauth/start
+    with patch("api.backend_source.intervals_oauth.exchange_code_for_token") as mock_exchange:
+        mock_exchange.return_value = {
+            "access_token": "tok_secret_ignored",
+            "athlete_id": "i_start_1",
+            "intervals_username": "start_handle",
+        }
+        cb_res = process_activities(
+            make_v2_event(
+                method="GET",
+                raw_path="/oauth/callback",
+                query_params={"code": "code_ok", "state": signed_state},
+                headers={"Cookie": cookie_pair, "X-Forwarded-Proto": "https"},
+            ),
+            None,
+        )
+    assert cb_res["statusCode"] == 200
+    assert "Max-Age=0" in cb_res["headers"]["Set-Cookie"]
+    athlete = get_athlete("i_start_1")
+    assert athlete["clubs"] == ["almas_inquietas"]
+    assert "access_token" not in athlete
+
+
+def test_oauth_callback_rejects_csrf_attacks(monkeypatch):
+    from api.backend_source import process_activities
+
+    monkeypatch.setattr(config, "INTERVALS_CLIENT_SECRET", "oauth-secret-123")
+    valid_state, valid_cookie = make_oauth_state_and_cookie("almas_inquietas")
+
+    csrf_cases = [
+        # Unsigned raw club_id as state
+        ({"code": "abc", "state": "almas_inquietas"}, {"Cookie": valid_cookie}),
+        # Tampered signed state
+        ({"code": "abc", "state": valid_state + "tamper"}, {"Cookie": valid_cookie}),
+        # Missing oauth_state cookie
+        ({"code": "abc", "state": valid_state}, {}),
+        # Mismatched oauth_state cookie
+        ({"code": "abc", "state": valid_state}, {"Cookie": "oauth_state=wrong_nonce"}),
+    ]
+
+    with patch("api.backend_source.intervals_oauth.exchange_code_for_token") as mock_exchange:
+        for query_params, headers in csrf_cases:
+            res = process_activities(
+                make_v2_event(
+                    method="GET",
+                    raw_path="/oauth/callback",
+                    query_params=query_params,
+                    headers=headers,
+                ),
+                None,
+            )
+            assert res["statusCode"] == 400
+            assert "Invalid or expired authorization session" in res["body"]
+        mock_exchange.assert_not_called()
+
+
+def test_oauth_name_rejects_invalid_club_id(dynamodb_mock, monkeypatch):
+    import urllib.parse
+    from api.backend_source import process_activities
+    from api.db import save_athlete
+    from api.intervals_oauth import generate_name_token
+
+    monkeypatch.setattr(config, "INTERVALS_CLIENT_SECRET", "oauth-secret-123")
+    save_athlete("i_club_bad", "handle", "club_a")
+    token = generate_name_token("i_club_bad")
+
+    res = process_activities(
+        make_v2_event(
+            method="POST",
+            raw_path="/oauth/name",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            body=urllib.parse.urlencode({
+                "athlete_id": "i_club_bad",
+                "club_id": "../evil",
+                "token": token,
+                "name": "Runner",
+            }),
+        ),
+        None,
+    )
+    assert res["statusCode"] == 400
+    assert "Invalid club identifier" in res["body"]

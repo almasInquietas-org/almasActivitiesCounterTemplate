@@ -4,6 +4,7 @@ backend_source.py - AWS Lambda Function URL Router & Local Dev Server.
 Routes:
   - GET  /               -> Dashboard data (JSON)
   - POST /auth/token     -> HMAC-SHA256 handshake for frontend Bearer token
+  - GET  /oauth/start    -> Initiate Intervals.icu OAuth flow with CSRF state cookie
   - GET  /oauth/callback -> Intervals.icu OAuth callback & athlete registration (HTML)
   - POST /oauth/name     -> Save athlete display name after OAuth registration (HTML)
   - POST /webhook        -> Ingestion of real-time ACTIVITY_UPLOADED webhooks
@@ -11,6 +12,7 @@ Routes:
 import base64
 import binascii
 import hmac
+from http.cookies import SimpleCookie
 import json
 import logging
 import sys
@@ -61,6 +63,7 @@ SENSITIVE_HEADERS = frozenset({
 SENSITIVE_QUERY_PARAMS = frozenset({
     "code",
     "token",
+    "state",
     "access_token",
     "client_secret",
     "secret",
@@ -156,17 +159,45 @@ def _make_response(status_code: int, body_dict: dict[str, Any], origin: str | No
     }
 
 
-def _make_html_response(status_code: int, html_body: str, origin: str | None = None) -> dict[str, Any]:
+def _make_html_response(
+    status_code: int,
+    html_body: str,
+    origin: str | None = None,
+    extra_headers: dict[str, str] | None = None,
+) -> dict[str, Any]:
     """Helper to create standardized HTML responses."""
     headers = {
         "Content-Type": "text/html; charset=utf-8",
         **_make_cors_headers(origin),
     }
+    if extra_headers:
+        headers.update(extra_headers)
     return {
         "statusCode": status_code,
         "headers": headers,
         "body": html_body,
     }
+
+
+def _parse_cookies(cookie_header: str) -> dict[str, str]:
+    """Parse an HTTP Cookie header into a name -> value dictionary."""
+    if not cookie_header:
+        return {}
+    cookie = SimpleCookie()
+    try:
+        cookie.load(cookie_header)
+    except Exception:
+        return {}
+    return {name: morsel.value for name, morsel in cookie.items()}
+
+
+def _is_https_request(headers: dict[str, str]) -> bool:
+    """Return True when the request arrived over HTTPS (defaulting True outside localhost)."""
+    proto = str(headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    if proto:
+        return proto == "https"
+    host = str(headers.get("host") or "").split(":")[0].strip().lower()
+    return host not in ("localhost", "127.0.0.1", "::1", "[::1]")
 
 
 def _parse_event(event: dict[str, Any]) -> dict[str, Any]:
@@ -221,15 +252,112 @@ def _parse_event(event: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _handle_oauth_callback(query_params: dict[str, str], origin: str | None = None) -> dict[str, Any]:
+def _handle_oauth_start(
+    query_params: dict[str, str],
+    headers: dict[str, str],
+    origin: str | None = None,
+) -> dict[str, Any]:
+    """
+    Handles GET /oauth/start?club=<club_id>.
+    Validates club_id, generates a signed OAuth CSRF state token + matching
+    HttpOnly SameSite=Lax cookie, and redirects to Intervals.icu /oauth/authorize.
+    """
+    raw_club = (query_params.get("club") or "default").strip()
+    try:
+        club_id = intervals_oauth.validate_club_id(raw_club)
+    except ValueError:
+        logger.warning("[OAuth Start] Invalid club parameter rejected")
+        html = intervals_oauth.render_callback_html(
+            success=False,
+            club_id="default",
+            error_msg="Invalid club identifier. Please request a valid registration link.",
+        )
+        return _make_html_response(400, html, origin)
+
+    client_id = (config.INTERVALS_CLIENT_ID or "").strip()
+    if not client_id:
+        logger.error("[OAuth Start] INTERVALS_CLIENT_ID is not configured")
+        html = intervals_oauth.render_callback_html(
+            success=False,
+            club_id=club_id,
+            error_msg="OAuth registration is not configured. Please contact your club administrator.",
+        )
+        return _make_html_response(500, html, origin)
+
+    host = str(headers.get("host") or "").strip()
+    if not host:
+        logger.warning("[OAuth Start] Missing Host header")
+        html = intervals_oauth.render_callback_html(
+            success=False,
+            club_id=club_id,
+            error_msg="Unable to determine callback URL.",
+        )
+        return _make_html_response(400, html, origin)
+
+    is_https = _is_https_request(headers)
+    scheme = "https" if is_https else "http"
+    redirect_uri = f"{scheme}://{host}/oauth/callback"
+
+    try:
+        signed_state, csrf_nonce = intervals_oauth.generate_oauth_state(club_id)
+    except Exception:
+        logger.exception("[OAuth Start] Failed generating signed OAuth state")
+        html = intervals_oauth.render_callback_html(
+            success=False,
+            club_id=club_id,
+            error_msg="OAuth registration is temporarily unavailable. Please try again later.",
+        )
+        return _make_html_response(500, html, origin)
+
+    oauth_base = (config.INTERVALS_OAUTH_BASE_URL or config.DEFAULT_INTERVALS_OAUTH_BASE_URL).rstrip("/")
+    authorize_qs = urllib.parse.urlencode({
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "scope": "ACTIVITY:READ",
+        "state": signed_state,
+    })
+    authorize_url = f"{oauth_base}/oauth/authorize?{authorize_qs}"
+
+    cookie_parts = [
+        f"oauth_state={csrf_nonce}",
+        "HttpOnly",
+        "SameSite=Lax",
+        "Path=/oauth/callback",
+        "Max-Age=600",
+    ]
+    if is_https:
+        cookie_parts.append("Secure")
+
+    return {
+        "statusCode": 302,
+        "headers": {
+            "Location": authorize_url,
+            "Set-Cookie": "; ".join(cookie_parts),
+            "Cache-Control": "no-store",
+            **_make_cors_headers(origin),
+        },
+        "body": "",
+    }
+
+
+def _handle_oauth_callback(
+    query_params: dict[str, str],
+    headers: dict[str, str] | None = None,
+    origin: str | None = None,
+) -> dict[str, Any]:
     """
     Handles GET /oauth/callback.
     1. Checks for error=access_denied or missing code -> 400 HTML response.
-    2. Exchanges code for access token via Intervals.icu OAuth endpoint.
-    3. Saves athlete to DynamoDB (deduplicating club_id).
-    4. Returns 200 OK HTML confirmation page.
+    2. Verifies signed CSRF state parameter and matching HttpOnly oauth_state cookie.
+    3. Exchanges code for access token via Intervals.icu OAuth endpoint.
+    4. Saves athlete atomically to DynamoDB (without persisting access_token).
+    5. Clears single-use oauth_state cookie and returns 200 OK HTML confirmation page.
     """
-    club_id = query_params.get("state") or "default"
+    req_headers = headers or {}
+    raw_state = query_params.get("state") or ""
+    verified_state = intervals_oauth.verify_oauth_state(raw_state)
+    display_club = verified_state[0] if verified_state else "default"
+
     error_param = query_params.get("error")
     code = query_params.get("code")
 
@@ -239,21 +367,42 @@ def _handle_oauth_callback(query_params: dict[str, str], origin: str | None = No
             if error_param == "access_denied"
             else f"Authorization failed: {error_param}"
         )
-        logger.warning("[OAuth Callback] Error parameter received: %s (club_id=%s)", msg, club_id)
+        logger.warning("[OAuth Callback] Error parameter received: %s (club_id=%s)", msg, display_club)
         html = intervals_oauth.render_callback_html(
             success=False,
-            club_id=club_id,
+            club_id=display_club,
             error_msg=msg,
         )
         return _make_html_response(400, html, origin)
 
     if not code:
         msg = "Missing authorization code in callback parameters."
-        logger.warning("[OAuth Callback] %s (club_id=%s)", msg, club_id)
+        logger.warning("[OAuth Callback] %s (club_id=%s)", msg, display_club)
+        html = intervals_oauth.render_callback_html(
+            success=False,
+            club_id=display_club,
+            error_msg=msg,
+        )
+        return _make_html_response(400, html, origin)
+
+    if verified_state is None:
+        logger.warning("[OAuth Callback] Invalid or expired OAuth state parameter")
+        html = intervals_oauth.render_callback_html(
+            success=False,
+            club_id="default",
+            error_msg="Invalid or expired authorization session. Please start registration again.",
+        )
+        return _make_html_response(400, html, origin)
+
+    club_id, expected_nonce = verified_state
+    cookies = _parse_cookies(str(req_headers.get("cookie") or ""))
+    cookie_nonce = str(cookies.get("oauth_state") or "")
+    if not cookie_nonce or not hmac.compare_digest(cookie_nonce, expected_nonce):
+        logger.warning("[OAuth Callback] Missing or mismatched oauth_state CSRF cookie (club_id=%s)", club_id)
         html = intervals_oauth.render_callback_html(
             success=False,
             club_id=club_id,
-            error_msg=msg,
+            error_msg="Invalid or expired authorization session. Please start registration again.",
         )
         return _make_html_response(400, html, origin)
 
@@ -276,16 +425,14 @@ def _handle_oauth_callback(query_params: dict[str, str], origin: str | None = No
         )
         return _make_html_response(500, html, origin)
 
-    # Save athlete to database
+    # Save athlete to database (never persist plaintext third-party access_token)
     athlete_id = token_data["athlete_id"]
     intervals_username = token_data["intervals_username"]
-    access_token = token_data["access_token"]
 
     try:
         saved_athlete = db.save_athlete(
             athlete_id=athlete_id,
             intervals_username=intervals_username,
-            access_token=access_token,
             club_id=club_id,
         )
         logger.info(
@@ -319,7 +466,26 @@ def _handle_oauth_callback(query_params: dict[str, str], origin: str | None = No
         name_token=name_token,
         show_name_form=True,
     )
-    return _make_html_response(200, html, origin)
+
+    clear_cookie_parts = [
+        "oauth_state=",
+        "HttpOnly",
+        "SameSite=Lax",
+        "Path=/oauth/callback",
+        "Max-Age=0",
+    ]
+    if _is_https_request(req_headers):
+        clear_cookie_parts.append("Secure")
+
+    return _make_html_response(
+        200,
+        html,
+        origin,
+        extra_headers={
+            "Set-Cookie": "; ".join(clear_cookie_parts),
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 def _parse_name_payload(body_str: str, headers: dict[str, str]) -> dict[str, str]:
@@ -356,7 +522,17 @@ def _handle_oauth_name(
         return _make_html_response(400, html, origin)
 
     athlete_id = str(form_data.get("athlete_id") or "").strip()
-    club_id = str(form_data.get("club_id") or "").strip() or "default"
+    raw_club_id = str(form_data.get("club_id") or "").strip() or "default"
+    try:
+        club_id = intervals_oauth.validate_club_id(raw_club_id)
+    except ValueError:
+        html = intervals_oauth.render_callback_html(
+            success=False,
+            club_id="default",
+            error_msg="Invalid club identifier.",
+        )
+        return _make_html_response(400, html, origin)
+
     token = str(form_data.get("token") or "").strip()
     raw_name = str(form_data.get("name") or "")
 
@@ -625,15 +801,15 @@ def process_activities(event: dict[str, Any], context: object = None) -> dict[st
         # Rate limiting check for user-facing routes
         elif rate_limiter.is_rate_limited(client_ip):
             response = _make_response(429, {"error": "Too Many Requests"}, origin)
+        # Route: GET /oauth/start
+        elif method == "GET" and path == "/oauth/start":
+            response = _handle_oauth_start(parsed["query_params"], parsed["headers"], origin)
         # Route: GET /oauth/callback
         elif method == "GET" and path == "/oauth/callback":
-            response = _handle_oauth_callback(parsed["query_params"], origin)
+            response = _handle_oauth_callback(parsed["query_params"], parsed["headers"], origin)
         # Route: POST /oauth/name
         elif method == "POST" and path == "/oauth/name":
             response = _handle_oauth_name(parsed["body"], parsed["headers"], origin)
-        # Route: POST /webhook
-        elif method == "POST" and path == "/webhook":
-            response = _handle_webhook(parsed["body"], origin)
         # Route: POST /auth/token
         elif method == "POST" and path == "/auth/token":
             response = _handle_auth_token(parsed["headers"], origin)

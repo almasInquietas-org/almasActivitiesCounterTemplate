@@ -32,6 +32,7 @@ def test_load_config_empty_env_uses_safe_defaults():
     assert cfg.RATE_LIMIT_MAX == 60
     assert cfg.RATE_LIMIT_WINDOW == 60
     assert cfg.CORS_ALLOWED_ORIGINS == ()
+    assert cfg.ALLOWED_CLUBS == ()
 
 
 def test_empty_env_prevents_429_and_401_outage(monkeypatch):
@@ -127,3 +128,12 @@ def test_app_config_is_immutable():
     cfg = api_config.load_config({})
     with pytest.raises(FrozenInstanceError):
         cfg.RATE_LIMIT_MAX = 999  # type: ignore[misc]
+
+
+def test_allowed_clubs_parsing_filters_invalid_entries(caplog):
+    with caplog.at_level(logging.WARNING):
+        cfg = api_config.load_config({
+            "ALLOWED_CLUBS": "almas_inquietas, club-2, ../evil, bad club, ",
+        })
+    assert cfg.ALLOWED_CLUBS == ("almas_inquietas", "club-2")
+    assert "Ignoring invalid ALLOWED_CLUBS entry" in caplog.text
