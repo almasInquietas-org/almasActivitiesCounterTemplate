@@ -189,5 +189,73 @@ def test_build_dashboard_data_filters_and_last_activities(monkeypatch):
     assert data["total_activities"] == 1
     assert len(data["last_activities"]) == 1
     assert data["last_activities"][0]["id"] == "act_4"
-    assert data["last_activities"][0]["date"] == "2026-10-22T10:00:00"
+    assert data["last_activities"][0]["date"] == "2026-10-22T10:00:00Z"
     assert data["last_activities"][0]["distance_km"] == 12.0
+
+
+def test_start_date_excludes_undated_and_respects_utc_offsets(monkeypatch):
+    raw_activities = [
+        {
+            "activity_id": "act_missing_date",
+            "athlete_id": "id_1",
+            "athlete": "Runner 1",
+            "title": "Undated Run",
+            "type": "Run",
+            "distance_km": Decimal("50.0"),
+            "start_date": "",
+        },
+        {
+            "activity_id": "act_before_utc",
+            "athlete_id": "id_1",
+            "athlete": "Runner 1",
+            "title": "Late Local Oct 17 UTC",
+            "type": "Run",
+            "distance_km": Decimal("7.0"),
+            "start_date": "2026-10-18T00:30:00+02:00",  # 2026-10-17T22:30:00Z
+        },
+        {
+            "activity_id": "act_after_utc",
+            "athlete_id": "id_1",
+            "athlete": "Runner 1",
+            "title": "Valid Oct 18 UTC",
+            "type": "Run",
+            "distance_km": Decimal("11.0"),
+            "start_date": "2026-10-18T02:30:00+02:00",  # 2026-10-18T00:30:00Z
+        },
+    ]
+    monkeypatch.setattr("api.services.get_all_activities", lambda: raw_activities)
+    monkeypatch.setattr("api.services.config.START_DATE", "2026-10-18")
+
+    data = services.build_dashboard_data()
+    assert data["total_km"] == 11.0
+    assert data["total_activities"] == 1
+    assert [a["id"] for a in data["last_activities"]] == ["act_after_utc"]
+    assert data["last_activities"][0]["date"] == "2026-10-18T00:30:00Z"
+
+
+def test_leaderboard_athlete_name_deterministic_from_newest_activity(monkeypatch):
+    older = {
+        "activity_id": "act_old",
+        "athlete_id": "i_ath_1",
+        "athlete": "old_handle",
+        "title": "Old Run",
+        "type": "Run",
+        "distance_km": Decimal("5.0"),
+        "start_date": "2026-10-20T09:00:00+02:00",  # 07:00Z
+    }
+    newer = {
+        "activity_id": "act_new",
+        "athlete_id": "i_ath_1",
+        "athlete": "Daniel Fernandez",
+        "title": "New Run",
+        "type": "Run",
+        "distance_km": Decimal("12.5"),
+        "start_date": "2026-10-20T08:30:00Z",  # 08:30Z (newer than 07:00Z)
+    }
+
+    for scan_order in ([older, newer], [newer, older]):
+        monkeypatch.setattr("api.services.get_all_activities", lambda acts=scan_order: acts)
+        data = services.build_dashboard_data()
+        assert len(data["top_athletes"]) == 1
+        assert data["top_athletes"][0]["athlete_name"] == "Daniel Fernandez"
+        assert data["top_athletes"][0]["lastIncrement"] == 12.5

@@ -217,7 +217,7 @@ def test_save_activity_new(dynamodb_mock):
     assert item["distance_km"] == Decimal("10.05")
     assert item["moving_time_seconds"] == 3600
     assert item["total_elevation_gain"] == Decimal("120.5")
-    assert item["start_date"] == "2026-10-24T08:00:00"
+    assert item["start_date"] == "2026-10-24T08:00:00Z"
 
 
 def test_save_activity_idempotency_duplicate(dynamodb_mock):
@@ -264,12 +264,53 @@ def test_save_activity_fallback_fields(dynamodb_mock):
     table = db.get_activities_table()
     item = table.get_item(Key={"activity_id": "act_minimal"}).get("Item")
     assert item["distance_km"] == Decimal("5.25")
-    assert item["start_date"] == "2026-10-23T10:00:00"
+    assert item["start_date"] == "2026-10-23T10:00:00Z"
     assert item["title"] == ""
     assert item["type"] == ""
     assert item["sport_type"] == ""
     assert item["moving_time_seconds"] == 0
     assert item["total_elevation_gain"] == Decimal("0")
+
+
+def test_save_activity_rejects_malformed_negative_and_non_finite_numbers(dynamodb_mock):
+    invalid_payloads = [
+        {"id": "bad_1", "distance": "bad"},
+        {"id": "bad_2", "distance": -500},
+        {"id": "bad_3", "distance": float("nan")},
+        {"id": "bad_4", "distance": float("inf")},
+        {"id": "bad_5", "distance_km": -1.5},
+        {"id": "bad_6", "distance": True},
+        {"id": "bad_7", "distance": 1000, "total_elevation_gain": "NaN"},
+        {"id": "bad_8", "distance": 1000, "total_elevation_gain": -10},
+        {"id": "bad_9", "distance": 1000, "moving_time": "12.5"},
+        {"id": "bad_10", "distance": 1000, "moving_time": -30},
+        {"id": "bad_11", "distance": 1000, "moving_time": False},
+    ]
+    for payload in invalid_payloads:
+        with pytest.raises(ValueError):
+            db.save_activity(
+                activity=payload,
+                athlete_id="ath_bad",
+                athlete_name="Tester",
+                clubs=["club_a"],
+            )
+
+
+def test_save_activity_prefers_utc_start_date_and_normalizes_offsets(dynamodb_mock):
+    saved = db.save_activity(
+        activity={
+            "id": "act_tz",
+            "distance": 5000,
+            "start_date": "2026-10-24T09:00:00+02:00",
+            "start_date_local": "2026-10-24T09:00:00",
+        },
+        athlete_id="ath_tz",
+        athlete_name="TZ Runner",
+        clubs=["club_a"],
+    )
+    assert saved is True
+    item = db.get_activities_table().get_item(Key={"activity_id": "act_tz"}).get("Item")
+    assert item["start_date"] == "2026-10-24T07:00:00Z"
 
 
 def test_get_all_activities(dynamodb_mock):

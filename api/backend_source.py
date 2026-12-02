@@ -647,6 +647,7 @@ def _handle_webhook(body_str: str, origin: str | None = None) -> dict[str, Any]:
 
     processed_count = 0
     saved_count = 0
+    errors_count = 0
 
     for event in events:
         if not isinstance(event, dict):
@@ -663,30 +664,46 @@ def _handle_webhook(body_str: str, origin: str | None = None) -> dict[str, Any]:
         if raw_activity_id is None or str(raw_activity_id).strip() == "":
             continue
 
+        raw_athlete_id = event.get("athlete_id")
+        if raw_athlete_id is None or str(raw_athlete_id).strip() == "":
+            continue
+        athlete_id = str(raw_athlete_id).strip()
+
         processed_count += 1
 
-        raw_athlete_id = event.get("athlete_id")
-        if not raw_athlete_id:
-            continue
-        athlete_id = str(raw_athlete_id)
+        try:
+            athlete = db.get_athlete(athlete_id)
+            if not athlete:
+                # Unknown athlete registered elsewhere or deleted, skip gracefully
+                logger.info("[Webhook] Skipping activity_id=%s for unregistered athlete_id=%s", raw_activity_id, athlete_id)
+                continue
 
-        athlete = db.get_athlete(athlete_id)
-        if not athlete:
-            # Unknown athlete registered elsewhere or deleted, skip gracefully
-            logger.info("[Webhook] Skipping activity_id=%s for unregistered athlete_id=%s", raw_activity_id, athlete_id)
-            continue
+            athlete_name = db.get_athlete_display_name(athlete)
+            clubs = athlete.get("clubs", [])
 
-        athlete_name = db.get_athlete_display_name(athlete)
-        clubs = athlete.get("clubs", [])
-
-        is_new = db.save_activity(
-            activity=activity_data,
-            athlete_id=athlete_id,
-            athlete_name=athlete_name,
-            clubs=clubs,
-        )
-        if is_new:
-            saved_count += 1
+            is_new = db.save_activity(
+                activity=activity_data,
+                athlete_id=athlete_id,
+                athlete_name=athlete_name,
+                clubs=clubs,
+            )
+            if is_new:
+                saved_count += 1
+        except ValueError as err:
+            errors_count += 1
+            logger.warning(
+                "[Webhook] Invalid activity payload skipped (activity_id=%s, athlete_id=%s): %s",
+                raw_activity_id,
+                athlete_id,
+                err,
+            )
+        except Exception:
+            errors_count += 1
+            logger.exception(
+                "[Webhook] Unexpected error processing activity_id=%s for athlete_id=%s",
+                raw_activity_id,
+                athlete_id,
+            )
 
     return _make_response(
         200,
@@ -694,6 +711,7 @@ def _handle_webhook(body_str: str, origin: str | None = None) -> dict[str, Any]:
             "status": "ok",
             "processed": processed_count,
             "saved": saved_count,
+            "errors": errors_count,
         },
         origin,
     )
