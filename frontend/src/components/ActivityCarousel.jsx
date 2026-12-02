@@ -6,7 +6,9 @@ import ActivityCard from './ActivityCard.jsx';
  * All activities received from the backend are shown (count controlled by LAST_ACT on server).
  */
 function ActivityCarousel({ activities }) {
-  if (!activities || activities.length === 0) {
+  const safeActivities = Array.isArray(activities) ? activities : [];
+
+  if (safeActivities.length === 0) {
     return (
       <div className="carousel-section">
         <div className="section-title">
@@ -31,13 +33,13 @@ function ActivityCarousel({ activities }) {
           fontWeight: 400,
           color: 'var(--text-muted)',
         }}>
-          {activities.length} actividades
+          {safeActivities.length} actividades
         </span>
       </div>
 
       <div className="carousel-track">
-        {activities.map((activity, index) => (
-          <ActivityCard key={activity.id || index} activity={activity} />
+        {safeActivities.map((activity, index) => (
+          <ActivityCard key={activity?.id || index} activity={activity} />
         ))}
       </div>
     </div>

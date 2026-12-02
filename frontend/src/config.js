@@ -15,21 +15,24 @@ export const SPORT_CONFIG = {
   default:    { icon: '⚡', label: 'Actividad' },
 };
 
-export function getSportConfig(sportType) {
-  if (!sportType) return SPORT_CONFIG.default;
+// Precompute key order once at module load for substring matching (longer/more specific keys first)
+const SORTED_SPORT_KEYS = Object.keys(SPORT_CONFIG)
+  .filter((key) => key !== 'default')
+  .toSorted((a, b) => b.length - a.length);
 
-  // 1. Try exact match first
-  if (SPORT_CONFIG[sportType]) {
+export function getSportConfig(sportType) {
+  if (typeof sportType !== 'string' || !sportType.trim()) {
+    return SPORT_CONFIG.default;
+  }
+
+  // 1. Try own-property exact match first (avoids prototype keys like toString/constructor)
+  if (sportType !== 'default' && Object.hasOwn(SPORT_CONFIG, sportType)) {
     return SPORT_CONFIG[sportType];
   }
 
-  // 2. Try case-insensitive substring match
-  // Sort keys by length descending to match longer/more specific keys first (e.g. 'VirtualRun' before 'Run')
+  // 2. Try case-insensitive substring match using precomputed key priority
   const sportTypeLower = sportType.toLowerCase();
-  const keys = Object.keys(SPORT_CONFIG).filter(k => k !== 'default');
-  const sortedKeys = [...keys].sort((a, b) => b.length - a.length);
-
-  for (const key of sortedKeys) {
+  for (const key of SORTED_SPORT_KEYS) {
     if (sportTypeLower.includes(key.toLowerCase())) {
       return SPORT_CONFIG[key];
     }

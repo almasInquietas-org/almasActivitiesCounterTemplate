@@ -1,8 +1,14 @@
-import React, { useState, useEffect, useCallback } from 'react'
+import React, { useState, useEffect, useCallback, useRef } from 'react'
 import './App.css'
 import { DASHBOARD_API_PATH } from './config.js'
 import ActivityCarousel from './components/ActivityCarousel.jsx'
 import checkpointFlag from '../images/checkpoint_flag.png'
+import {
+  computeProgressPercentage,
+  normalizeCheckpoints,
+  normalizeDashboardData,
+  toFiniteNumber,
+} from './utils/dashboardSafety.js'
 
 // ---------------------------------------------------------------------------
 // Query param helper — reads ?view= from the URL
@@ -64,10 +70,11 @@ function LoadingSkeleton({ view }) {
 // KM Counter section — hides progress bar when goalKm is null
 // ---------------------------------------------------------------------------
 function CounterSection({ totalKm, goalKm, totalActivities, checkpoints = [] }) {
-  const hasGoal = goalKm !== null && goalKm !== undefined;
-  const percentage = hasGoal
-    ? Math.min(Math.max((totalKm / goalKm) * 100, 0), 100)
-    : null;
+  const safeTotalKm = toFiniteNumber(totalKm, 0);
+  const safeTotalActivities = Math.max(0, Math.trunc(toFiniteNumber(totalActivities, 0)));
+  const hasGoal = typeof goalKm === 'number' && Number.isFinite(goalKm) && goalKm > 0;
+  const percentage = hasGoal ? computeProgressPercentage(safeTotalKm, goalKm) : null;
+  const normalizedCheckpoints = hasGoal ? normalizeCheckpoints(checkpoints, goalKm) : [];
 
   return (
     <div className="glass-card counter-section">
@@ -75,7 +82,7 @@ function CounterSection({ totalKm, goalKm, totalActivities, checkpoints = [] }) 
 
       <div>
         <span className="counter-number" id="total-km-counter">
-          {totalKm.toLocaleString('es-ES', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}
+          {safeTotalKm.toLocaleString('es-ES', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}
         </span>
         <span className="counter-unit">km</span>
       </div>
@@ -96,12 +103,11 @@ function CounterSection({ totalKm, goalKm, totalActivities, checkpoints = [] }) 
             <div className="progress-fill" style={{ width: `${percentage}%` }} />
 
             {/* Checkpoint markers */}
-            {checkpoints.map((cp) => {
-              const position = Math.min((cp / goalKm) * 100, 100);
-              const achieved = totalKm >= cp;
+            {normalizedCheckpoints.map(({ value: cp, position, key }) => {
+              const achieved = safeTotalKm >= cp;
               return (
                 <div
-                  key={cp}
+                  key={key}
                   className={`checkpoint-marker ${achieved ? 'achieved' : ''}`}
                   style={{ left: `${position}%` }}
                   title={`${cp.toLocaleString('es-ES')} km`}
@@ -122,13 +128,13 @@ function CounterSection({ totalKm, goalKm, totalActivities, checkpoints = [] }) 
             Progreso: <strong>{percentage.toFixed(1)}%</strong>
             {' '}·{' '}
             <span style={{ color: 'var(--text-muted)' }}>
-              {totalActivities} actividades registradas
+              {safeTotalActivities} actividades registradas
             </span>
           </p>
         </div>
       ) : (
         <p className="counter-activities-note">
-          {totalActivities} actividades registradas
+          {safeTotalActivities} actividades registradas
         </p>
       )}
     </div>
@@ -139,6 +145,8 @@ function CounterSection({ totalKm, goalKm, totalActivities, checkpoints = [] }) 
 // Leaderboard section
 // ---------------------------------------------------------------------------
 function LeaderboardSection({ topAthletes }) {
+  const athletes = Array.isArray(topAthletes) ? topAthletes : [];
+
   return (
     <div className="glass-card leaderboard-section">
       <div className="section-title">
@@ -154,18 +162,20 @@ function LeaderboardSection({ topAthletes }) {
         </span>
       </div>
 
-      {topAthletes.length === 0 ? (
+      {athletes.length === 0 ? (
         <p style={{ color: 'var(--text-muted)', fontSize: '0.9rem' }}>
           Aún no hay atletas registrados.
         </p>
       ) : (
         <div className="athlete-list">
-          {topAthletes.map((athlete, index) => {
+          {athletes.map((athlete, index) => {
             const rank = index + 1;
             const medal = getMedal(rank);
+            const currentKm = toFiniteNumber(athlete?.currentKm, 0);
+            const lastIncrement = toFiniteNumber(athlete?.lastIncrement, 0);
             return (
               <div
-                key={athlete.athlete_id || `${athlete.athlete_name}-${rank}`}
+                key={athlete?.athlete_id || `${athlete?.athlete_name || 'athlete'}-${rank}`}
                 className={`athlete-row ${rank <= 3 ? `top-${rank}` : ''}`}
                 id={`athlete-row-${rank}`}
               >
@@ -174,17 +184,17 @@ function LeaderboardSection({ topAthletes }) {
                 </div>
 
                 <div className="athlete-info">
-                  <div className="athlete-name">{athlete.athlete_name}</div>
-                  {athlete.lastIncrement > 0 && (
+                  <div className="athlete-name">{athlete?.athlete_name || 'Atleta'}</div>
+                  {lastIncrement > 0 && (
                     <div className="athlete-increment">
-                      Última: <span>+{athlete.lastIncrement.toFixed(2)} km</span>
+                      Última: <span>+{lastIncrement.toFixed(2)} km</span>
                     </div>
                   )}
                 </div>
 
                 <div>
                   <span className="athlete-km">
-                    {athlete.currentKm.toLocaleString('es-ES', {
+                    {currentKm.toLocaleString('es-ES', {
                       minimumFractionDigits: 2,
                       maximumFractionDigits: 2,
                     })}
@@ -207,10 +217,12 @@ function App() {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  const abortControllerRef = useRef(null);
 
   // Read view once on mount — no need to re-read on navigation since the
   // page doesn't do client-side routing.
   const view = useViewParam();
+  const shellClassName = view ? `dashboard-shell view-${view}` : 'dashboard-shell';
 
   // Derive which sections are visible
   const showCounter    = !view || view === 'counter';
@@ -221,6 +233,10 @@ function App() {
   const showHeader = !view || view === 'counter';
 
   const fetchData = useCallback(async () => {
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
     setLoading(true);
     setError(null);
     try {
@@ -228,7 +244,7 @@ function App() {
       const requestUrl = club
         ? `${DASHBOARD_API_PATH}?club=${encodeURIComponent(club)}`
         : DASHBOARD_API_PATH;
-      const response = await fetch(requestUrl);
+      const response = await fetch(requestUrl, { signal: controller.signal });
 
       if (!response.ok) {
         const text = await response.text();
@@ -237,26 +253,43 @@ function App() {
 
       const json = await response.json();
 
-      if (typeof json.total_km === 'undefined') {
+      if (
+        !json ||
+        typeof json !== 'object' ||
+        Array.isArray(json) ||
+        typeof json.total_km === 'undefined'
+      ) {
         throw new Error("Respuesta inesperada del servidor.");
+      }
+
+      if (controller.signal.aborted) {
+        return;
       }
 
       setData(json);
     } catch (err) {
+      if (err?.name === 'AbortError' || controller.signal.aborted) {
+        return;
+      }
       console.error('Error fetching data:', err);
-      setError(err.message);
+      setError(err instanceof Error ? err.message : 'Error al cargar los datos.');
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted && abortControllerRef.current === controller) {
+        setLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
     fetchData();
+    return () => {
+      abortControllerRef.current?.abort();
+    };
   }, [fetchData]);
 
   // --- Loading state ---
   if (loading) return (
-    <div id="root" className={view ? `view-${view}` : ''}>
+    <main className={shellClassName}>
       {showHeader && (
         <header className="dashboard-header">
           <h1>Rides the Wave</h1>
@@ -264,12 +297,12 @@ function App() {
         </header>
       )}
       <LoadingSkeleton view={view} />
-    </div>
+    </main>
   );
 
   // --- Error state ---
   if (error) return (
-    <div id="root" className={view ? `view-${view}` : ''}>
+    <main className={shellClassName}>
       {showHeader && (
         <header className="dashboard-header">
           <h1>Rides the Wave</h1>
@@ -282,23 +315,18 @@ function App() {
           🔄 Reintentar
         </button>
       </div>
-    </div>
+    </main>
   );
 
   // --- Data ---
-  // goal_km can be null when the env var is not set — CounterSection handles this
-  const goalKm        = data.config?.goal_km ?? null;
-  const checkpoints   = data.config?.checkpoints ?? [];
-  const totalKm       = data.total_km ?? 0;
-  const topAthletes   = data.top_athletes ?? [];
-  const lastActivities = data.last_activities ?? [];
+  const normalized = normalizeDashboardData(data);
 
   return (
-    <div id="root" className={view ? `view-${view}` : ''}>
+    <main className={shellClassName}>
       {/* ---- Header (full view and counter view only) ---- */}
       {showHeader && (
         <header className="dashboard-header">
-          <h1>{data.config?.title || "Rides the Wave"}</h1>
+          <h1>{normalized.title}</h1>
           <p className="subtitle">
             Cada kilómetro recorrido cuenta. Juntos llegamos más lejos.
           </p>
@@ -310,25 +338,25 @@ function App() {
         {/* ---- KM Counter + Progress ---- */}
         {showCounter && (
           <CounterSection
-            totalKm={totalKm}
-            goalKm={goalKm}
-            totalActivities={data.total_activities}
-            checkpoints={checkpoints}
+            totalKm={normalized.totalKm}
+            goalKm={normalized.goalKm}
+            totalActivities={normalized.totalActivities}
+            checkpoints={normalized.checkpoints}
           />
         )}
 
         {/* ---- Leaderboard ---- */}
         {showRanking && (
-          <LeaderboardSection topAthletes={topAthletes} />
+          <LeaderboardSection topAthletes={normalized.topAthletes} />
         )}
 
         {/* ---- Activity Carousel ---- */}
         {showActivities && (
-          <ActivityCarousel activities={lastActivities} />
+          <ActivityCarousel activities={normalized.lastActivities} />
         )}
 
       </div>
-    </div>
+    </main>
   );
 }
 
