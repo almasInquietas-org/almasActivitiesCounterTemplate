@@ -259,3 +259,57 @@ def test_leaderboard_athlete_name_deterministic_from_newest_activity(monkeypatch
         assert len(data["top_athletes"]) == 1
         assert data["top_athletes"][0]["athlete_name"] == "Daniel Fernandez"
         assert data["top_athletes"][0]["lastIncrement"] == 12.5
+
+
+def test_decimal_aggregation_avoids_float_drift(monkeypatch):
+    raw_activities = [
+        {
+            "activity_id": f"act_drift_{idx}",
+            "athlete_id": "ath_drift",
+            "athlete": "Decimal Runner",
+            "title": "Micro Run",
+            "type": "Run",
+            "distance_km": Decimal("0.11"),
+            "start_date": f"2026-10-20T00:{idx // 60:02d}:{idx % 60:02d}Z",
+        }
+        for idx in range(1000)
+    ]
+    monkeypatch.setattr("api.services.get_all_activities", lambda: raw_activities)
+
+    data = services.build_dashboard_data()
+    assert data["total_km"] == 110.0
+    assert data["total_activities"] == 1000
+    assert data["top_athletes"][0]["currentKm"] == 110.0
+    assert data["top_athletes"][0]["lastIncrement"] == 0.11
+
+
+def test_filter_criteria_compiled_once_and_matches_filters(monkeypatch):
+    monkeypatch.setattr("api.services.config.CLUB_FILTER", "almas_inquietas")
+    monkeypatch.setattr("api.services.config.ACT_TYPE_FILTER", "Run, VirtualRun")
+    monkeypatch.setattr("api.services.config.ACT_TITLE_FILTER", "[private]")
+    monkeypatch.setattr("api.services.config.START_DATE", "2026-10-18")
+
+    criteria = services.FilterCriteria.from_config(club_filter="override_club")
+    assert criteria.target_club == "override_club"
+    assert criteria.allowed_types == frozenset({"run", "virtualrun"})
+    assert criteria.title_exclusion == "[private]"
+    assert criteria.start_date_utc == "2026-10-18T00:00:00Z"
+
+    assert services._matches_filters(
+        {
+            "clubs": ["override_club"],
+            "type": "VirtualRun",
+            "title": "Morning Spin",
+            "start_date": "2026-10-18T08:00:00Z",
+        },
+        criteria=criteria,
+    ) is True
+    assert services._matches_filters(
+        {
+            "clubs": ["override_club"],
+            "type": "Run",
+            "title": "Morning [PRIVATE] Run",
+            "start_date": "2026-10-18T08:00:00Z",
+        },
+        criteria=criteria,
+    ) is False

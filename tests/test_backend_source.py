@@ -1300,3 +1300,92 @@ def test_webhook_mixed_valid_and_malformed_events_and_missing_athlete_id(dynamod
 
     stored_ids = {act["activity_id"] for act in get_all_activities()}
     assert stored_ids == {"mix_ok_1", "mix_ok_2"}
+
+
+def test_webhook_memoizes_athlete_lookup_within_batch(dynamodb_mock, monkeypatch):
+    from unittest.mock import MagicMock
+    from api import db
+    from api.backend_source import process_activities
+
+    monkeypatch.setattr(config, "INTERVALS_WEBHOOK_SECRET", "test-secret")
+    db.save_athlete("i_memo_1", "memo_handle", "almas_inquietas", name="Memo Runner")
+
+    payload = {
+        "secret": "test-secret",
+        "events": [
+            {
+                "athlete_id": "i_memo_1",
+                "type": "ACTIVITY_UPLOADED",
+                "activity": {"id": "memo_1", "distance": 5000, "type": "Run"},
+            },
+            {
+                "athlete_id": "i_memo_1",
+                "type": "ACTIVITY_UPLOADED",
+                "activity": {"id": "memo_2", "distance": 6000, "type": "Run"},
+            },
+            {
+                "athlete_id": "i_memo_1",
+                "type": "ACTIVITY_UPLOADED",
+                "activity": {"id": "memo_3", "distance": 7000, "type": "Run"},
+            },
+            {
+                "athlete_id": "i_unreg",
+                "type": "ACTIVITY_UPLOADED",
+                "activity": {"id": "memo_unreg_1", "distance": 1000, "type": "Run"},
+            },
+            {
+                "athlete_id": "i_unreg",
+                "type": "ACTIVITY_UPLOADED",
+                "activity": {"id": "memo_unreg_2", "distance": 1000, "type": "Run"},
+            },
+        ],
+    }
+
+    wrapped_get = MagicMock(wraps=db.get_athlete)
+    monkeypatch.setattr("api.backend_source.db.get_athlete", wrapped_get)
+
+    res = process_activities(
+        make_v2_event(method="POST", raw_path="/webhook", body=json.dumps(payload)),
+        None,
+    )
+    assert res["statusCode"] == 200
+    body = json.loads(res["body"])
+    assert body["processed"] == 5
+    assert body["saved"] == 3
+    assert body["errors"] == 0
+    assert wrapped_get.call_count == 2
+
+
+def test_dashboard_emits_cache_control_headers(dynamodb_mock, monkeypatch):
+    import hashlib
+    import hmac
+    import time
+    from api.backend_source import process_activities
+
+    # 1. Passthrough mode -> public short cache
+    res_public = process_activities(make_v2_event(method="GET", raw_path="/"), None)
+    assert res_public["statusCode"] == 200
+    assert res_public["headers"]["Cache-Control"] == "public, max-age=30, stale-while-revalidate=60"
+
+    # 2. Authenticated mode -> private cache
+    monkeypatch.setattr(config, "API_KEY", "k1")
+    monkeypatch.setattr(config, "API_SIGNING_SECRET", "s1")
+    now_ts = str(time.time())
+    nonce = "cache-nonce-1"
+    sig = hmac.new(b"s1", f"{now_ts}.{nonce}".encode("utf-8"), hashlib.sha256).hexdigest()
+    tok_res = process_activities(
+        make_v2_event(
+            method="POST",
+            raw_path="/auth/token",
+            headers={"x-api-key": "k1", "x-timestamp": now_ts, "x-nonce": nonce, "x-signature": sig},
+        ),
+        None,
+    )
+    token = json.loads(tok_res["body"])["token"]
+
+    res_private = process_activities(
+        make_v2_event(method="GET", raw_path="/", headers={"authorization": f"Bearer {token}"}),
+        None,
+    )
+    assert res_private["statusCode"] == 200
+    assert res_private["headers"]["Cache-Control"] == "private, max-age=30"
