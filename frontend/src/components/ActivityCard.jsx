@@ -1,5 +1,6 @@
 import React from 'react';
 import { getSportConfig } from '../config.js';
+import { formatActivityDate, toFiniteNumber } from '../utils/dashboardSafety.js';
 
 /**
  * ActivityCard — A single activity card in the carousel.
@@ -7,15 +8,10 @@ import { getSportConfig } from '../config.js';
  * NO map/polyline — club API does not provide route data.
  */
 function ActivityCard({ activity }) {
-  const sport = getSportConfig(activity.sport_type || activity.type);
-
-  const formattedDate = activity.date
-    ? new Date(activity.date).toLocaleDateString('es-ES', {
-        day: '2-digit',
-        month: 'short',
-        year: 'numeric',
-      })
-    : '—';
+  const safeActivity = activity && typeof activity === 'object' ? activity : {};
+  const sport = getSportConfig(safeActivity.sport_type || safeActivity.type);
+  const formattedDate = formatActivityDate(safeActivity.date);
+  const distanceText = toFiniteNumber(safeActivity.distance_km, 0).toFixed(2);
 
   return (
     <div className="activity-card">
@@ -24,17 +20,17 @@ function ActivityCard({ activity }) {
         <span>{sport.label}</span>
       </div>
 
-      <div className="activity-card-title" title={activity.title}>
-        {activity.title || 'Actividad'}
+      <div className="activity-card-title" title={safeActivity.title}>
+        {safeActivity.title || 'Actividad'}
       </div>
 
       <div className="activity-card-athlete">
-        👤 {activity.athlete || '—'}
+        👤 {safeActivity.athlete || '—'}
       </div>
 
       <div>
         <span className="activity-card-distance">
-          {activity.distance_km?.toFixed(2) ?? '0.00'}
+          {distanceText}
         </span>
         <span className="activity-card-distance-unit">km</span>
       </div>
