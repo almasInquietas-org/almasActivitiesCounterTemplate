@@ -313,6 +313,28 @@ def test_save_activity_prefers_utc_start_date_and_normalizes_offsets(dynamodb_mo
     assert item["start_date"] == "2026-10-24T07:00:00Z"
 
 
+def test_dynamodb_resource_pooled_per_region_and_resettable(monkeypatch):
+    from unittest.mock import MagicMock
+
+    db.reset_dynamodb_resource()
+    mock_resource = MagicMock(side_effect=lambda service, region_name: MagicMock(region=region_name))
+    monkeypatch.setattr(db.boto3, "resource", mock_resource)
+    monkeypatch.setattr(api_config, "AWS_REGION", "eu-north-1")
+
+    db.get_athletes_table()
+    db.get_activities_table()
+    db.get_athletes_table()
+    assert mock_resource.call_count == 1
+
+    monkeypatch.setattr(api_config, "AWS_REGION", "us-east-1")
+    db.get_athletes_table()
+    assert mock_resource.call_count == 2
+
+    db.reset_dynamodb_resource()
+    db.get_athletes_table()
+    assert mock_resource.call_count == 3
+
+
 def test_get_all_activities(dynamodb_mock):
     assert db.get_all_activities() == []
 

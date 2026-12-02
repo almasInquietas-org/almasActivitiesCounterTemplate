@@ -146,12 +146,23 @@ def _make_cors_headers(origin: str | None = None) -> dict[str, str]:
     return headers
 
 
-def _make_response(status_code: int, body_dict: dict[str, Any], origin: str | None = None) -> dict[str, Any]:
+DASHBOARD_PUBLIC_CACHE_CONTROL = "public, max-age=30, stale-while-revalidate=60"
+DASHBOARD_PRIVATE_CACHE_CONTROL = "private, max-age=30"
+
+
+def _make_response(
+    status_code: int,
+    body_dict: dict[str, Any],
+    origin: str | None = None,
+    extra_headers: dict[str, str] | None = None,
+) -> dict[str, Any]:
     """Helper to create standardized JSON responses."""
     headers = {
         "Content-Type": "application/json",
         **_make_cors_headers(origin),
     }
+    if extra_headers:
+        headers.update(extra_headers)
     return {
         "statusCode": status_code,
         "headers": headers,
@@ -648,6 +659,7 @@ def _handle_webhook(body_str: str, origin: str | None = None) -> dict[str, Any]:
     processed_count = 0
     saved_count = 0
     errors_count = 0
+    athlete_cache: dict[str, dict | None] = {}
 
     for event in events:
         if not isinstance(event, dict):
@@ -672,7 +684,12 @@ def _handle_webhook(body_str: str, origin: str | None = None) -> dict[str, Any]:
         processed_count += 1
 
         try:
-            athlete = db.get_athlete(athlete_id)
+            if athlete_id in athlete_cache:
+                athlete = athlete_cache[athlete_id]
+            else:
+                athlete = db.get_athlete(athlete_id)
+                athlete_cache[athlete_id] = athlete
+
             if not athlete:
                 # Unknown athlete registered elsewhere or deleted, skip gracefully
                 logger.info("[Webhook] Skipping activity_id=%s for unregistered athlete_id=%s", raw_activity_id, athlete_id)
@@ -746,7 +763,8 @@ def _handle_dashboard(
     Handles GET /.
     Verifies Bearer token if auth enabled and returns aggregated dashboard data.
     """
-    if auth.is_auth_enabled():
+    auth_enabled = auth.is_auth_enabled()
+    if auth_enabled:
         auth_header = headers.get("authorization", "")
         if not auth_header.startswith("Bearer "):
             return _make_response(401, {"error": "Missing or invalid Authorization header"}, origin)
@@ -756,7 +774,8 @@ def _handle_dashboard(
 
     club_param = query_params.get("club")
     data = services.build_dashboard_data(club_filter=club_param)
-    return _make_response(200, data, origin)
+    cache_control = DASHBOARD_PRIVATE_CACHE_CONTROL if auth_enabled else DASHBOARD_PUBLIC_CACHE_CONTROL
+    return _make_response(200, data, origin, extra_headers={"Cache-Control": cache_control})
 
 
 class BadRequestError(Exception):

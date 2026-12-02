@@ -1,49 +1,95 @@
 """
 services.py - Business logic and dashboard data aggregation.
 """
-from decimal import Decimal
+from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from api import api_config as config
 from api.db import get_all_activities
 from api.utils import normalize_utc_timestamp
+
+TOP_ATHLETES_LIMIT = 10
+DEFAULT_LAST_ACTIVITIES_LIMIT = config.DEFAULT_LAST_ACT
+_TWO_PLACES = Decimal("0.01")
+
+
+@dataclass(frozen=True)
+class FilterCriteria:
+    """Pre-compiled activity filter criteria for a single dashboard request."""
+
+    target_club: str
+    allowed_types: frozenset[str]
+    title_exclusion: str
+    start_date_utc: str
+
+    @classmethod
+    def from_config(cls, club_filter: str | None = None) -> "FilterCriteria":
+        target_club = ((club_filter if club_filter is not None else config.CLUB_FILTER) or "").strip()
+        act_type_raw = (config.ACT_TYPE_FILTER or "").strip().lower()
+        allowed_types = frozenset(t.strip() for t in act_type_raw.split(",") if t.strip())
+        title_exclusion = (config.ACT_TITLE_FILTER or "").strip().lower()
+        raw_start = (config.START_DATE or "").strip()
+        start_date_utc = (normalize_utc_timestamp(raw_start) or raw_start) if raw_start else ""
+        return cls(
+            target_club=target_club,
+            allowed_types=allowed_types,
+            title_exclusion=title_exclusion,
+            start_date_utc=start_date_utc,
+        )
+
+
+def _to_decimal_km(raw_dist: object) -> Decimal:
+    """Convert a finite numeric distance into a 2-decimal-place Decimal."""
+    if raw_dist is None or isinstance(raw_dist, bool):
+        return Decimal("0.00")
+    try:
+        if isinstance(raw_dist, Decimal):
+            dec = raw_dist
+        elif isinstance(raw_dist, (int, float)):
+            dec = Decimal(str(raw_dist))
+        else:
+            return Decimal("0.00")
+    except (InvalidOperation, ValueError):
+        return Decimal("0.00")
+
+    if not dec.is_finite():
+        return Decimal("0.00")
+    return dec.quantize(_TWO_PLACES, rounding=ROUND_HALF_UP)
 
 
 def _matches_filters(
     activity: dict,
     club_filter: str | None = None,
+    *,
+    criteria: FilterCriteria | None = None,
 ) -> bool:
     """
     Evaluates whether an activity satisfies club, sport type, title, and start date filters.
     """
-    # 1. Club filter: parameter takes precedence over config.CLUB_FILTER
-    target_club = (club_filter if club_filter is not None else config.CLUB_FILTER) or ""
-    target_club = target_club.strip()
-    if target_club:
+    active_criteria = criteria if criteria is not None else FilterCriteria.from_config(club_filter=club_filter)
+
+    # 1. Club filter
+    if active_criteria.target_club:
         clubs = activity.get("clubs") or []
-        if target_club not in clubs:
+        if active_criteria.target_club not in clubs:
             return False
 
-    # 2. Activity type / sport_type filter (supports comma-separated list of types)
-    act_type_filter = (config.ACT_TYPE_FILTER or "").strip().lower()
-    if act_type_filter:
-        allowed_types = {t.strip() for t in act_type_filter.split(",") if t.strip()}
+    # 2. Activity type / sport_type filter
+    if active_criteria.allowed_types:
         act_type = str(activity.get("type") or "").strip().lower()
         sport_type = str(activity.get("sport_type") or "").strip().lower()
-        if act_type not in allowed_types and sport_type not in allowed_types:
+        if act_type not in active_criteria.allowed_types and sport_type not in active_criteria.allowed_types:
             return False
 
     # 3. Title filter (substring exclusion, case-insensitive)
-    title_filter = (config.ACT_TITLE_FILTER or "").strip().lower()
-    if title_filter:
+    if active_criteria.title_exclusion:
         title = str(activity.get("title") or "").lower()
-        if title_filter in title:
+        if active_criteria.title_exclusion in title:
             return False
 
     # 4. Start date filter (canonical UTC comparison; undated activities are excluded)
-    raw_start_filter = (config.START_DATE or "").strip()
-    if raw_start_filter:
-        start_date_filter = normalize_utc_timestamp(raw_start_filter) or raw_start_filter
+    if active_criteria.start_date_utc:
         act_date = normalize_utc_timestamp(activity.get("start_date") or "")
-        if not act_date or act_date < start_date_filter:
+        if not act_date or act_date < active_criteria.start_date_utc:
             return False
 
     return True
@@ -59,21 +105,19 @@ def build_dashboard_data(club_filter: str | None = None) -> dict:
     - config (goal_km, title, checkpoints)
     """
     all_activities = get_all_activities()
+    criteria = FilterCriteria.from_config(club_filter=club_filter)
 
-    filtered_activities = [
-        act for act in all_activities
-        if _matches_filters(act, club_filter=club_filter)
-    ]
-
-    total_km = 0.0
+    total_km = Decimal("0.00")
+    filtered_count = 0
     athletes_stats: dict[str, dict] = {}
     normalized_activities: list[dict] = []
 
-    for act in filtered_activities:
-        # Distance
-        raw_dist = act.get("distance_km", 0.0)
-        dist_km = float(raw_dist) if isinstance(raw_dist, (Decimal, int, float)) else 0.0
-        dist_km = round(dist_km, 2)
+    for act in all_activities:
+        if not _matches_filters(act, criteria=criteria):
+            continue
+
+        filtered_count += 1
+        dist_km = _to_decimal_km(act.get("distance_km"))
         total_km += dist_km
 
         # Athlete identification: primary key is athlete_id
@@ -81,19 +125,27 @@ def build_dashboard_data(club_filter: str | None = None) -> dict:
         athlete_name = str(act.get("athlete") or "").strip()
         start_date = normalize_utc_timestamp(act.get("start_date") or "")
         activity_id = str(act.get("activity_id") or act.get("id") or "")
+        act_key = (start_date, activity_id)
 
         if athlete_id not in athletes_stats:
+            has_name = bool(athlete_name and athlete_name != "Unknown")
             athletes_stats[athlete_id] = {
-                "currentKm": 0.0,
-                "activities": [],
+                "current_km": dist_km,
+                "latest_key": act_key,
+                "last_increment": dist_km,
+                "latest_named_key": act_key if has_name else None,
+                "latest_name": athlete_name if has_name else "Unknown",
             }
-        athletes_stats[athlete_id]["currentKm"] += dist_km
-        athletes_stats[athlete_id]["activities"].append({
-            "activity_id": activity_id,
-            "athlete_name": athlete_name,
-            "distance_km": dist_km,
-            "start_date": start_date,
-        })
+        else:
+            stat = athletes_stats[athlete_id]
+            stat["current_km"] += dist_km
+            if act_key > stat["latest_key"]:
+                stat["latest_key"] = act_key
+                stat["last_increment"] = dist_km
+            if athlete_name and athlete_name != "Unknown":
+                if stat["latest_named_key"] is None or act_key > stat["latest_named_key"]:
+                    stat["latest_named_key"] = act_key
+                    stat["latest_name"] = athlete_name
 
         # Activity item representation
         moving_time = act.get("moving_time_seconds")
@@ -106,42 +158,29 @@ def build_dashboard_data(club_filter: str | None = None) -> dict:
             "athlete": athlete_name or "Unknown",
             "type": str(act.get("type") or ""),
             "sport_type": str(act.get("sport_type") or act.get("type") or ""),
-            "distance_km": dist_km,
+            "distance_km": float(dist_km),
             "moving_time_seconds": int(moving_time or 0),
             "date": start_date,
         })
 
-    total_km = round(total_km, 2)
-
     # Compute top_athletes
-    top_athletes = []
-    for ath_id, stat in athletes_stats.items():
-        # Deterministically pick lastIncrement and athlete_name from most recent activity
-        sorted_user_acts = sorted(
-            stat["activities"],
-            key=lambda a: (a["start_date"], a["activity_id"]),
-            reverse=True,
-        )
-        last_increment = sorted_user_acts[0]["distance_km"] if sorted_user_acts else 0.0
-        resolved_name = next(
-            (a["athlete_name"] for a in sorted_user_acts if a["athlete_name"] and a["athlete_name"] != "Unknown"),
-            "Unknown",
-        )
-
-        top_athletes.append({
+    top_athletes = [
+        {
             "athlete_id": ath_id,
-            "athlete_name": resolved_name,
-            "currentKm": round(stat["currentKm"], 2),
-            "lastIncrement": round(last_increment, 2),
-        })
+            "athlete_name": stat["latest_name"],
+            "currentKm": float(stat["current_km"].quantize(_TWO_PLACES, rounding=ROUND_HALF_UP)),
+            "lastIncrement": float(stat["last_increment"].quantize(_TWO_PLACES, rounding=ROUND_HALF_UP)),
+        }
+        for ath_id, stat in athletes_stats.items()
+    ]
 
     # Sort top_athletes descending by currentKm
     top_athletes.sort(key=lambda a: a["currentKm"], reverse=True)
-    top_athletes = top_athletes[:10]
+    top_athletes = top_athletes[:TOP_ATHLETES_LIMIT]
 
     # Sort last_activities descending by date
     normalized_activities.sort(key=lambda a: a["date"], reverse=True)
-    limit = config.LAST_ACT if (config.LAST_ACT and config.LAST_ACT > 0) else config.DEFAULT_LAST_ACT
+    limit = config.LAST_ACT if (config.LAST_ACT and config.LAST_ACT > 0) else DEFAULT_LAST_ACTIVITIES_LIMIT
     last_activities = normalized_activities[:limit]
 
     # Config section
@@ -152,8 +191,8 @@ def build_dashboard_data(club_filter: str | None = None) -> dict:
         checkpoints = []
 
     return {
-        "total_km": total_km,
-        "total_activities": len(filtered_activities),
+        "total_km": float(total_km.quantize(_TWO_PLACES, rounding=ROUND_HALF_UP)),
+        "total_activities": filtered_count,
         "top_athletes": top_athletes,
         "last_activities": last_activities,
         "config": {

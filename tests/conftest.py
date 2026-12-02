@@ -3,7 +3,7 @@ import os
 import pytest
 import boto3
 from moto import mock_aws
-from api import api_config as config, auth, rate_limiter
+from api import api_config as config, auth, db, rate_limiter
 
 # Ensure dummy credentials and test region are set before any boto3 client initializes
 os.environ["AWS_ACCESS_KEY_ID"] = "testing"
@@ -27,6 +27,7 @@ def reset_global_test_state(monkeypatch):
     """
     auth.clear_tokens()
     rate_limiter.clear_history()
+    db.reset_dynamodb_resource()
 
     default_cfg = config.load_config({
         "AWS_REGION": "eu-north-1",
@@ -56,25 +57,29 @@ def aws_credentials():
 @pytest.fixture
 def dynamodb_mock(aws_credentials):
     """Provides a mocked DynamoDB resource with ATHLETES and ACTIVITIES tables initialized."""
+    db.reset_dynamodb_resource()
     with mock_aws():
-        dynamodb = boto3.resource("dynamodb", region_name="eu-north-1")
+        try:
+            dynamodb = boto3.resource("dynamodb", region_name="eu-north-1")
 
-        # Create ATHLETES table (PK: athlete_id [String])
-        athletes_table = dynamodb.create_table(
-            TableName="ATHLETES_DEV",
-            KeySchema=[{"AttributeName": "athlete_id", "KeyType": "HASH"}],
-            AttributeDefinitions=[{"AttributeName": "athlete_id", "AttributeType": "S"}],
-            BillingMode="PAY_PER_REQUEST",
-        )
-        athletes_table.wait_until_exists()
+            # Create ATHLETES table (PK: athlete_id [String])
+            athletes_table = dynamodb.create_table(
+                TableName="ATHLETES_DEV",
+                KeySchema=[{"AttributeName": "athlete_id", "KeyType": "HASH"}],
+                AttributeDefinitions=[{"AttributeName": "athlete_id", "AttributeType": "S"}],
+                BillingMode="PAY_PER_REQUEST",
+            )
+            athletes_table.wait_until_exists()
 
-        # Create ACTIVITIES table (PK: activity_id [String])
-        activities_table = dynamodb.create_table(
-            TableName="ACTIVITIES_DEV",
-            KeySchema=[{"AttributeName": "activity_id", "KeyType": "HASH"}],
-            AttributeDefinitions=[{"AttributeName": "activity_id", "AttributeType": "S"}],
-            BillingMode="PAY_PER_REQUEST",
-        )
-        activities_table.wait_until_exists()
+            # Create ACTIVITIES table (PK: activity_id [String])
+            activities_table = dynamodb.create_table(
+                TableName="ACTIVITIES_DEV",
+                KeySchema=[{"AttributeName": "activity_id", "KeyType": "HASH"}],
+                AttributeDefinitions=[{"AttributeName": "activity_id", "AttributeType": "S"}],
+                BillingMode="PAY_PER_REQUEST",
+            )
+            activities_table.wait_until_exists()
 
-        yield dynamodb
+            yield dynamodb
+        finally:
+            db.reset_dynamodb_resource()

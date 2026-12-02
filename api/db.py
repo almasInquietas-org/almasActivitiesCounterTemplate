@@ -10,10 +10,22 @@ from botocore.exceptions import ClientError
 from api import api_config as config
 from api.utils import normalize_utc_timestamp
 
+_dynamodb_resources: dict[str, Any] = {}
+
+
+def reset_dynamodb_resource() -> None:
+    """Clear cached boto3 DynamoDB resources (used by test fixtures for moto isolation)."""
+    _dynamodb_resources.clear()
+
 
 def get_dynamodb_resource():
-    """Returns a boto3 DynamoDB resource configured with current config region."""
-    return boto3.resource("dynamodb", region_name=config.AWS_REGION)
+    """Returns a cached boto3 DynamoDB resource configured with current config region."""
+    region = config.AWS_REGION
+    resource = _dynamodb_resources.get(region)
+    if resource is None:
+        resource = boto3.resource("dynamodb", region_name=region)
+        _dynamodb_resources[region] = resource
+    return resource
 
 
 def get_athletes_table():
