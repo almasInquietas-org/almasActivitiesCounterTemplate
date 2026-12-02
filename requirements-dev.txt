@@ -1,0 +1,5 @@
+# Pinned Python development & CI/CD test dependencies
+boto3==1.42.0
+moto[dynamodb]==5.2.1
+pytest==9.0.3
+PyYAML==6.0.3

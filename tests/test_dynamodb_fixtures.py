@@ -1,5 +1,3 @@
-import pytest
-from moto import mock_aws
 from api import api_config
 
 

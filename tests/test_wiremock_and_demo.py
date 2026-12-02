@@ -3,9 +3,6 @@ Unit and integration tests for WireMock stubs and demo scripts.
 """
 import json
 import os
-import subprocess
-import sys
-from decimal import Decimal
 from unittest.mock import MagicMock, patch
 import pytest
 

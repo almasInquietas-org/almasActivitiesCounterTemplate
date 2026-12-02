@@ -1,10 +1,4 @@
-import pytest
 from api import rate_limiter, api_config
-
-
-@pytest.fixture(autouse=True)
-def reset_rate_limiter():
-    rate_limiter.clear_history()
 
 
 def test_rate_limiter_allows_under_limit(monkeypatch):

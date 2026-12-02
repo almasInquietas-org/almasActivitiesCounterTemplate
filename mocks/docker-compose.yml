@@ -1,6 +1,6 @@
 services:
   wiremock:
-    image: wiremock/wiremock:latest
+    image: wiremock/wiremock:3.13.2
     container_name: wiremock-intervals
     ports:
       - "8089:8080"

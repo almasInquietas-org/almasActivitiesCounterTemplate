@@ -1,27 +1,28 @@
-import assert from 'node:assert/strict';
-import test from 'node:test';
+import { describe, expect, it } from 'vitest';
 import { SPORT_CONFIG, getSportConfig } from './config.js';
 
-test('getSportConfig returns exact sport matches', () => {
-  assert.deepEqual(getSportConfig('Run'), SPORT_CONFIG.Run);
-  assert.deepEqual(getSportConfig('VirtualRun'), SPORT_CONFIG.VirtualRun);
-});
+describe('getSportConfig', () => {
+  it('returns exact sport matches', () => {
+    expect(getSportConfig('Run')).toEqual(SPORT_CONFIG.Run);
+    expect(getSportConfig('VirtualRun')).toEqual(SPORT_CONFIG.VirtualRun);
+  });
 
-test('getSportConfig matches longer substrings before shorter ones', () => {
-  assert.deepEqual(getSportConfig('VirtualRunIndoor'), SPORT_CONFIG.VirtualRun);
-  assert.deepEqual(getSportConfig('TrailRun'), SPORT_CONFIG.Run);
-});
+  it('matches longer substrings before shorter ones', () => {
+    expect(getSportConfig('VirtualRunIndoor')).toEqual(SPORT_CONFIG.VirtualRun);
+    expect(getSportConfig('TrailRun')).toEqual(SPORT_CONFIG.Run);
+  });
 
-test('getSportConfig safely rejects Object.prototype keys', () => {
-  for (const key of ['toString', 'constructor', '__proto__', 'valueOf', 'hasOwnProperty']) {
-    const result = getSportConfig(key);
-    assert.deepEqual(result, SPORT_CONFIG.default);
-    assert.equal(typeof result, 'object');
-  }
-});
+  it('safely rejects Object.prototype keys', () => {
+    for (const key of ['toString', 'constructor', '__proto__', 'valueOf', 'hasOwnProperty']) {
+      const result = getSportConfig(key);
+      expect(result).toEqual(SPORT_CONFIG.default);
+      expect(typeof result).toBe('object');
+    }
+  });
 
-test('getSportConfig handles default, empty, whitespace, and non-string inputs', () => {
-  for (const input of ['default', '', '   ', null, undefined, 123, {}]) {
-    assert.deepEqual(getSportConfig(input), SPORT_CONFIG.default);
-  }
+  it('handles default, empty, whitespace, and non-string inputs', () => {
+    for (const input of ['default', '', '   ', null, undefined, 123, {}]) {
+      expect(getSportConfig(input)).toEqual(SPORT_CONFIG.default);
+    }
+  });
 });
