@@ -101,38 +101,42 @@ ACTIVITY_TEMPLATES = [
     ("i_demo_12", "Sesión de piscina recuperación", "Swim", 1.8, 2100, 0, 6),
 ]
 
-ATHLETES_TABLE_NAME = ""
-ACTIVITIES_TABLE_NAME = ""
+ALLOWED_SEED_ENVS = frozenset({"dev", "pre"})
+
+
+def _validate_non_prod_table(table_name: str, label: str) -> str:
+    """Validate that a target DynamoDB table name is non-empty and never targets prod."""
+    cleaned = (table_name or "").strip()
+    if not cleaned:
+        raise ValueError(f"Empty {label} table name is not allowed.")
+    if "prod" in cleaned.lower():
+        raise ValueError(
+            f"CRITICAL SAFETY ERROR: Refusing to seed or reset production table '{cleaned}'."
+        )
+    return cleaned
 
 
 def get_tables(env: str):
-    """Resolve DynamoDB Table resources based on environment."""
-    global ATHLETES_TABLE_NAME, ACTIVITIES_TABLE_NAME
+    """Resolve non-production DynamoDB Table resources based on environment."""
+    target_env = (env or "").strip().lower()
+    if target_env not in ALLOWED_SEED_ENVS:
+        raise ValueError(
+            f"CRITICAL SAFETY ERROR: Environment '{env}' is not in allowed non-prod allowlist {sorted(ALLOWED_SEED_ENVS)}."
+        )
 
-    target_env = env.strip().lower()
-    if target_env == "prod" or target_env.endswith("_prod"):
-        print("❌ CRITICAL SAFETY ERROR: Refusing to seed or reset PRODUCTION tables!", file=sys.stderr)
-        sys.exit(1)
-
-    if target_env == "pre":
-        athletes_env = os.environ.get("ATHLETES_TABLE_NAME")
-        activities_env = os.environ.get("ACTIVITIES_TABLE_NAME")
-        ATHLETES_TABLE_NAME = athletes_env if athletes_env else "ATHLETES_PRE"
-        ACTIVITIES_TABLE_NAME = activities_env if activities_env else "ACTIVITIES_PRE"
-    else:
-        athletes_env = os.environ.get("ATHLETES_TABLE_NAME")
-        activities_env = os.environ.get("ACTIVITIES_TABLE_NAME")
-        ATHLETES_TABLE_NAME = athletes_env if athletes_env else "ATHLETES_DEV"
-        ACTIVITIES_TABLE_NAME = activities_env if activities_env else "ACTIVITIES_DEV"
-
-    # CRITICAL SAFETY CHECK: Refuse to touch any table ending with _PROD
-    if ATHLETES_TABLE_NAME.upper().endswith("_PROD") or ACTIVITIES_TABLE_NAME.upper().endswith("_PROD"):
-        print("❌ CRITICAL SAFETY ERROR: Refusing to seed or reset PRODUCTION tables!", file=sys.stderr)
-        sys.exit(1)
+    suffix = "PRE" if target_env == "pre" else "DEV"
+    athletes_table_name = _validate_non_prod_table(
+        os.environ.get("ATHLETES_TABLE_NAME") or f"ATHLETES_{suffix}",
+        "ATHLETES",
+    )
+    activities_table_name = _validate_non_prod_table(
+        os.environ.get("ACTIVITIES_TABLE_NAME") or f"ACTIVITIES_{suffix}",
+        "ACTIVITIES",
+    )
 
     region = os.environ.get("AWS_REGION", "eu-north-1")
     dynamodb = boto3.resource("dynamodb", region_name=region)
-    return dynamodb.Table(ATHLETES_TABLE_NAME), dynamodb.Table(ACTIVITIES_TABLE_NAME)
+    return dynamodb.Table(athletes_table_name), dynamodb.Table(activities_table_name)
 
 
 def truncate_table(table, key_name: str):
@@ -157,7 +161,7 @@ def seed(env: str = "dev", reset: bool = False, club: str = "almas_inquietas") -
     athletes_table, activities_table = get_tables(env)
 
     if reset:
-        print(f"🧹 Resetting tables for {env.upper()}...")
+        print(f"🧹 Resetting tables for {env.strip().upper()}...")
         truncate_table(athletes_table, "athlete_id")
         truncate_table(activities_table, "activity_id")
         print("   Tables wiped successfully.")
@@ -165,7 +169,7 @@ def seed(env: str = "dev", reset: bool = False, club: str = "almas_inquietas") -
     athlete_map = {a["id"]: a["name"] for a in DEMO_ATHLETES}
 
     # Seed athletes
-    print(f"👥 Seeding {len(DEMO_ATHLETES)} athletes into {ATHLETES_TABLE_NAME}...")
+    print(f"👥 Seeding {len(DEMO_ATHLETES)} athletes into {athletes_table.name}...")
     now_iso = datetime.now(timezone.utc).isoformat()
     with athletes_table.batch_writer() as batch:
         for a in DEMO_ATHLETES:
@@ -181,7 +185,7 @@ def seed(env: str = "dev", reset: bool = False, club: str = "almas_inquietas") -
             )
 
     # Seed activities
-    print(f"🏃 Seeding {len(ACTIVITY_TEMPLATES)} activities into {ACTIVITIES_TABLE_NAME}...")
+    print(f"🏃 Seeding {len(ACTIVITY_TEMPLATES)} activities into {activities_table.name}...")
     base_time = datetime.now(timezone.utc)
     total_km = 0.0
 
@@ -228,7 +232,11 @@ def main():
     parser.add_argument("--reset", action="store_true", help="Wipe target environment tables before seeding")
 
     args = parser.parse_args()
-    seed(env=args.env, reset=args.reset, club=args.club)
+    try:
+        seed(env=args.env, reset=args.reset, club=args.club)
+    except ValueError as err:
+        print(f"❌ {err}", file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

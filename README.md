@@ -137,7 +137,7 @@ docker compose -f mocks/docker-compose.yml up -d
 ```
 
 ### 5.2 Client Demo Playbook (`PRE`)
-Before a client meeting, reset and seed `PRE` with 12 realistic club athletes and 50 varied workouts (`Run`, `Ride`, `Swim`, `Hike`):
+Before a client meeting, reset and seed `PRE` with 12 realistic club athletes and 45 varied workouts (`Run`, `Ride`, `Swim`, `Hike`, `Walk`):
 
 ```bash
 python scripts/seed_demo_data.py --env pre --reset
@@ -147,6 +147,8 @@ During the live call:
 1. **Show Club Onboarding (`GET /oauth/start` -> `GET /oauth/callback`):** Open the `PRE` registration entrypoint (`https://<pre-lambda-url>/oauth/start?club=almas_inquietas`), which sets a signed CSRF state cookie and redirects to Intervals.icu / WireMock before returning the styled registration confirmation page.
 2. **Simulate a Real-Time Workout Upload (`POST /webhook`):**
    ```bash
-   python scripts/simulate_webhook.py --env pre --athlete "Laura M." --km 15.4 --type Run
+   PRE_API_URL="https://<pre-lambda-url>.lambda-url.eu-north-1.on.aws" \
+   INTERVALS_WEBHOOK_SECRET="<pre-webhook-secret>" \
+   python scripts/simulate_webhook.py --env pre --athlete-id i_demo_01 --km 15.4 --type Run
    ```
    Refresh or observe the `PRE` dashboard as total kilometers, recent activities, and leaderboard rankings update immediately.

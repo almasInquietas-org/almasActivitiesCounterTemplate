@@ -61,10 +61,17 @@ describe('Dashboard App & ErrorBoundary', () => {
     expect(shell).not.toBeNull();
     expect(container.querySelector('#root')).toBeNull();
 
-    expect(screen.getByRole('progressbar').getAttribute('aria-valuenow')).toBe('25.1');
+    const progressBar = screen.getByRole('progressbar');
+    expect(progressBar.getAttribute('aria-valuenow')).toBe('25');
+    expect(progressBar.getAttribute('aria-label')).toBe('Progreso hacia la meta');
     const markers = container.querySelectorAll('.checkpoint-marker');
     expect(markers).toHaveLength(2);
     expect(markers[1].style.left).toBe('100%');
+
+    expect(container.querySelector('ol.athlete-list[role="list"]')).not.toBeNull();
+    expect(container.querySelectorAll('ol.athlete-list > li.athlete-row')).toHaveLength(1);
+    expect(screen.getByText('4 actividades registradas')).toBeTruthy();
+    expect(screen.getByText('1 actividad')).toBeTruthy();
 
     expect(screen.getByText('Laura M.')).toBeTruthy();
     expect(screen.getByText('Salida matinal')).toBeTruthy();
@@ -154,6 +161,7 @@ describe('Dashboard App & ErrorBoundary', () => {
     expect(fetchSpy).toHaveBeenCalledTimes(1);
     expect(fetchSpy.mock.calls[0][0]).toBe('/api/dashboard?club=almas%20club');
     expect(container.querySelector('main.dashboard-shell.view-counter')).not.toBeNull();
+    expect(screen.getByText('1 actividad registrada')).toBeTruthy();
     expect(screen.queryByText('Ranking de atletas')).toBeNull();
     expect(screen.queryByText('Últimas aportaciones')).toBeNull();
   });

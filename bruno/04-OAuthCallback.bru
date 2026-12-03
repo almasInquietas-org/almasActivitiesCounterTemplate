@@ -5,16 +5,22 @@ meta {
 }
 
 get {
-  url: {{baseUrl}}/oauth/callback?code=mock_code_123&state=ciclistas_valencia
+  url: {{baseUrl}}/oauth/callback?code=mock_code_123&state={{oauthStateToken}}
   body: none
   auth: none
 }
 
 params:query {
   code: mock_code_123
-  state: ciclistas_valencia
+  state: {{oauthStateToken}}
 }
 
 headers {
   Accept: text/html
+  Cookie: oauth_state={{oauthStateNonce}}
+}
+
+docs {
+  To initiate an end-to-end OAuth flow in a browser, start at GET {{baseUrl}}/oauth/start?club=ciclistas_valencia,
+  which sets the HttpOnly oauth_state cookie and issues the signed state query token verified by GET /oauth/callback.
 }

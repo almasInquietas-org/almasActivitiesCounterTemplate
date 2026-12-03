@@ -310,6 +310,7 @@ def render_callback_html(
     safe_token = html.escape(name_token or "", quote=True)
     safe_error = html.escape(error_msg or "An unexpected error occurred during authorization.", quote=True)
     safe_form_error = html.escape(form_error or "", quote=True)
+    safe_brand = html.escape((config.TITLE or "Activities Counter").strip() or "Activities Counter", quote=True)
 
     if success:
         status_badge = (
@@ -393,7 +394,7 @@ def render_callback_html(
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{"Registration Successful" if success else "Registration Failed"} - Almas Inquietas</title>
+  <title>{"Registration Successful" if success else "Registration Failed"} - {safe_brand}</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Racing+Sans+One&display=swap" rel="stylesheet">
@@ -609,7 +610,7 @@ def render_callback_html(
       <h1>{headline}</h1>
       <div class="description">{description}</div>
       {tip_box}
-      <div class="footer">Almas Inquietas &bull; Intervals.icu Activities Counter</div>
+      <div class="footer">{safe_brand} &bull; Intervals.icu Activities Counter</div>
     </div>
   </div>
 </body>

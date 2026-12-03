@@ -58,12 +58,40 @@ def test_wiremock_mappings_valid_json():
 # ---------------------------------------------------------------------------
 
 def test_seed_demo_data_prod_safety_guard(monkeypatch):
-    """Safety guard: seed_demo_data must refuse to run if table ends with _PROD."""
+    """Safety guard: seed_demo_data must raise ValueError for prod/non-allowlisted envs and any prod table name."""
     from scripts import seed_demo_data
 
-    monkeypatch.setattr(seed_demo_data, "ATHLETES_TABLE_NAME", "ATHLETES_PROD")
+    for bad_env in ("prod", "PROD", "staging", ""):
+        with pytest.raises(ValueError):
+            seed_demo_data.get_tables(bad_env)
+
+    prod_table_names = (
+        "ATHLETES_PROD",
+        "PROD_ATHLETES",
+        "ATHLETES_PRODUCTION",
+        "activities_prod_v2",
+    )
+    for env_name in ("dev", "pre"):
+        for table_name in prod_table_names:
+            monkeypatch.setenv("ATHLETES_TABLE_NAME", table_name)
+            monkeypatch.setenv("ACTIVITIES_TABLE_NAME", f"ACTIVITIES_{env_name.upper()}")
+            with pytest.raises(ValueError):
+                seed_demo_data.get_tables(env_name)
+
+            monkeypatch.setenv("ATHLETES_TABLE_NAME", f"ATHLETES_{env_name.upper()}")
+            monkeypatch.setenv("ACTIVITIES_TABLE_NAME", table_name)
+            with pytest.raises(ValueError):
+                seed_demo_data.seed(env=env_name, reset=True)
+
+
+def test_seed_demo_data_main_exits_nonzero_on_safety_error(monkeypatch):
+    """CLI main() must catch ValueError from safety guard and exit non-zero."""
+    from scripts import seed_demo_data
+
+    monkeypatch.setenv("ATHLETES_TABLE_NAME", "ATHLETES_PRODUCTION")
+    monkeypatch.setattr("sys.argv", ["seed_demo_data.py", "--env", "dev", "--reset"])
     with pytest.raises(SystemExit) as exc_info:
-        seed_demo_data.seed(env="prod", reset=True)
+        seed_demo_data.main()
     assert exc_info.value.code != 0
 
 
@@ -165,4 +193,51 @@ def test_simulate_webhook_sends_valid_payload():
         assert events[0]["activity"]["name"] == "Live Demo Ride"
         assert events[0]["activity"]["distance"] == 25400
         assert events[0]["activity"]["type"] == "Ride"
+        assert str(events[0]["activity"]["id"]).startswith("demo_live_")
+        assert events[0]["timestamp"].endswith("Z")
+        assert events[0]["activity"]["start_date_local"].endswith("Z")
+
+
+def test_simulate_webhook_generates_distinct_ids_and_utc_timestamps():
+    """Back-to-back send_webhook() calls must produce unique IDs and UTC ISO-8601 timestamps."""
+    from scripts import simulate_webhook
+
+    mock_resp = MagicMock()
+    mock_resp.status = 200
+    mock_resp.read.return_value = json.dumps({"status": "ok"}).encode("utf-8")
+    mock_resp.__enter__.return_value = mock_resp
+    mock_resp.__exit__.return_value = None
+
+    with patch("urllib.request.urlopen", return_value=mock_resp) as mock_urlopen:
+        simulate_webhook.send_webhook(url="http://127.0.0.1:5000", secret="s")
+        simulate_webhook.send_webhook(url="http://127.0.0.1:5000", secret="s")
+
+    assert mock_urlopen.call_count == 2
+    p1 = json.loads(mock_urlopen.call_args_list[0][0][0].data.decode("utf-8"))
+    p2 = json.loads(mock_urlopen.call_args_list[1][0][0].data.decode("utf-8"))
+    id1 = p1["events"][0]["activity"]["id"]
+    id2 = p2["events"][0]["activity"]["id"]
+    assert id1 != id2
+    assert id1.startswith("demo_live_") and id2.startswith("demo_live_")
+    assert p1["events"][0]["timestamp"].endswith("Z")
+    assert p1["events"][0]["activity"]["start_date_local"].endswith("Z")
+
+
+def test_simulate_webhook_resolve_target_config(monkeypatch):
+    """Verify resolve_target_config handles --env pre env vars and missing config."""
+    from scripts import simulate_webhook
+
+    monkeypatch.delenv("PRE_API_URL", raising=False)
+    monkeypatch.delenv("API_URL", raising=False)
+    monkeypatch.delenv("PRE_WEBHOOK_SECRET", raising=False)
+    monkeypatch.delenv("INTERVALS_WEBHOOK_SECRET", raising=False)
+
+    with pytest.raises(ValueError):
+        simulate_webhook.resolve_target_config("pre", None, None)
+
+    monkeypatch.setenv("PRE_API_URL", "https://pre.example.invalid")
+    monkeypatch.setenv("INTERVALS_WEBHOOK_SECRET", "pre-secret-123")
+    url, secret = simulate_webhook.resolve_target_config("pre", None, None)
+    assert url == "https://pre.example.invalid"
+    assert secret == "pre-secret-123"
 

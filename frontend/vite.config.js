@@ -65,7 +65,7 @@ function serverDashboardProxyPlugin(env) {
 
 // https://vite.dev/config/
 export default defineConfig(({ mode }) => {
-  const env = loadEnv(mode, '.', '')
+  const env = loadEnv(mode, import.meta.dirname, '')
   return {
     plugins: [react(), serverDashboardProxyPlugin(env)],
     test: {
