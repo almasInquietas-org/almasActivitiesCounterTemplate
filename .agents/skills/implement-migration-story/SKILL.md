@@ -15,7 +15,7 @@ Follow this structured loop whenever implementing a story from `MIGRATION_STORIE
 1. Read `MIGRATION_STORIES.md` to inspect the target story's **Acceptance Criteria** and **Technical Tasks**.
 2. Read the corresponding sections in `MIGRATION_PLAN.md` (especially Section 5 for DynamoDB schema and Section 6 for API contracts).
 3. **Strict Scope Isolation:** Only create or modify files required by the current story. Do not prematurely implement future stories.
-4. If Git is initialized and on `master` or `pre`, create or switch to a feature branch:
+4. If Git is initialized and on `main` or `pre`, create or switch to a feature branch:
    `git checkout -b feature/story-<N>-<slug>`
 
 ## Step 2: RED — Write Failing Tests First

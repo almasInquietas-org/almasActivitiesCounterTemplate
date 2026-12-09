@@ -62,11 +62,25 @@ def dynamodb_mock():
             )
             athletes_table.wait_until_exists()
 
-            # Create ACTIVITIES table (PK: activity_id [String])
+            # Create ACTIVITIES table (PK: activity_id [String], GSI: club_date_index)
             activities_table = dynamodb.create_table(
                 TableName="ACTIVITIES_DEV",
                 KeySchema=[{"AttributeName": "activity_id", "KeyType": "HASH"}],
-                AttributeDefinitions=[{"AttributeName": "activity_id", "AttributeType": "S"}],
+                AttributeDefinitions=[
+                    {"AttributeName": "activity_id", "AttributeType": "S"},
+                    {"AttributeName": "gsi_pk", "AttributeType": "S"},
+                    {"AttributeName": "gsi_sk", "AttributeType": "S"},
+                ],
+                GlobalSecondaryIndexes=[
+                    {
+                        "IndexName": db.CLUB_DATE_INDEX_NAME,
+                        "KeySchema": [
+                            {"AttributeName": "gsi_pk", "KeyType": "HASH"},
+                            {"AttributeName": "gsi_sk", "KeyType": "RANGE"},
+                        ],
+                        "Projection": {"ProjectionType": "ALL"},
+                    }
+                ],
                 BillingMode="PAY_PER_REQUEST",
             )
             activities_table.wait_until_exists()

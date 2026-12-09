@@ -12,3 +12,5 @@ def test_dynamodb_fixtures_tables_created(dynamodb_mock):
 
     activities_table = dynamodb_mock.Table(api_config.ACTIVITIES_TABLE_NAME)
     assert activities_table.key_schema == [{"AttributeName": "activity_id", "KeyType": "HASH"}]
+    gsi_names = [idx["IndexName"] for idx in (activities_table.global_secondary_indexes or [])]
+    assert "club_date_index" in gsi_names

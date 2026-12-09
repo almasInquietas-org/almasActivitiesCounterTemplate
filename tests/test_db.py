@@ -355,3 +355,141 @@ def test_get_all_activities(dynamodb_mock):
     assert len(activities) == 2
     ids = {a["activity_id"] for a in activities}
     assert ids == {"1", "2"}
+
+    projected = db.get_all_activities(projected=True)
+    assert len(projected) == 2
+    assert {a["activity_id"] for a in projected} == {"1", "2"}
+
+
+def test_save_activity_writes_gsi_projections_and_materialized_summaries(dynamodb_mock):
+    from decimal import Decimal
+
+    saved = db.save_activity(
+        activity={
+            "id": "act_multi_1",
+            "name": "Cross Club Ride",
+            "type": "Ride",
+            "distance": 15250,
+            "start_date": "2026-10-25T09:00:00Z",
+        },
+        athlete_id="ath_1",
+        athlete_name="Laura Martinez",
+        clubs=["club_a", "club_b", "club_a"],
+    )
+    assert saved is True
+
+    table = db.get_activities_table()
+    canonical = table.get_item(Key={"activity_id": "act_multi_1"}).get("Item")
+    assert canonical["item_type"] == db.ITEM_TYPE_ACTIVITY
+    assert canonical["gsi_pk"] == "CLUB#__ALL__"
+    assert canonical["gsi_sk"] == "2026-10-25T09:00:00Z#act_multi_1"
+    assert canonical["clubs"] == ["club_a", "club_b"]
+
+    for club in ("club_a", "club_b"):
+        proj = table.get_item(Key={"activity_id": db.make_club_activity_pk(club, "act_multi_1")}).get("Item")
+        assert proj is not None
+        assert proj["item_type"] == db.ITEM_TYPE_CLUB_ACTIVITY
+        assert proj["source_activity_id"] == "act_multi_1"
+        assert proj["gsi_pk"] == f"CLUB#{club}"
+
+    for scope in (db.ALL_CLUBS_SCOPE, "club_a", "club_b"):
+        summary = db.get_club_summary("" if scope == db.ALL_CLUBS_SCOPE else scope)
+        assert summary is not None
+        assert summary["total_km"] == Decimal("15.25")
+        assert summary["total_activities"] == 1
+
+        ath_stats = db.query_athlete_stats_by_club("" if scope == db.ALL_CLUBS_SCOPE else scope)
+        assert len(ath_stats) == 1
+        assert ath_stats[0]["athlete_id"] == "ath_1"
+        assert ath_stats[0]["current_km"] == Decimal("15.25")
+        assert ath_stats[0]["last_increment"] == Decimal("15.25")
+        assert ath_stats[0]["latest_name"] == "Laura Martinez"
+
+    # Zero-club activity updates __ALL__ without failing
+    assert db.save_activity(
+        activity={"id": "act_solo", "distance": 4750, "start_date": "2026-10-26T08:00:00Z"},
+        athlete_id="ath_2",
+        athlete_name="Solo Runner",
+        clubs=[],
+    ) is True
+    assert db.get_club_summary()["total_km"] == Decimal("20.00")
+    assert db.get_club_summary()["total_activities"] == 2
+    assert len(db.get_all_activities()) == 2
+
+
+def test_duplicate_save_activity_does_not_double_increment_summaries(dynamodb_mock):
+    from decimal import Decimal
+
+    payload = {
+        "id": "act_dup_99",
+        "name": "Tempo Run",
+        "type": "Run",
+        "distance": 12000,
+        "start_date": "2026-10-25T07:00:00Z",
+    }
+    assert db.save_activity(payload, "ath_1", "Dani", ["club_a"]) is True
+    assert db.save_activity(payload, "ath_1", "Dani", ["club_a"]) is False
+
+    summary_all = db.get_club_summary()
+    summary_club = db.get_club_summary("club_a")
+    assert summary_all["total_km"] == Decimal("12.00")
+    assert summary_all["total_activities"] == 1
+    assert summary_club["total_km"] == Decimal("12.00")
+    assert summary_club["total_activities"] == 1
+
+    ath_stats = db.query_athlete_stats_by_club("club_a")
+    assert len(ath_stats) == 1
+    assert ath_stats[0]["current_km"] == Decimal("12.00")
+
+
+def test_out_of_order_save_activity_preserves_newest_increment_and_name(dynamodb_mock):
+    from decimal import Decimal
+
+    assert db.save_activity(
+        activity={"id": "act_newer", "distance": 18000, "start_date": "2026-10-26T10:00:00Z"},
+        athlete_id="ath_ooo",
+        athlete_name="Daniel Fernandez",
+        clubs=["club_a"],
+    ) is True
+    assert db.save_activity(
+        activity={"id": "act_older", "distance": 5000, "start_date": "2026-10-20T10:00:00Z"},
+        athlete_id="ath_ooo",
+        athlete_name="old_handle",
+        clubs=["club_a"],
+    ) is True
+
+    stats = db.query_athlete_stats_by_club("club_a")
+    assert len(stats) == 1
+    assert stats[0]["current_km"] == Decimal("23.00")
+    assert stats[0]["last_increment"] == Decimal("18.00")
+    assert stats[0]["latest_name"] == "Daniel Fernandez"
+
+
+def test_query_activities_by_club_filters_dates_and_limits_descending(dynamodb_mock):
+    db.save_activity(
+        activity={"id": "a1", "distance": 5000, "start_date": "2026-10-18T08:00:00Z"},
+        athlete_id="ath_1",
+        athlete_name="Ath 1",
+        clubs=["club_a"],
+    )
+    db.save_activity(
+        activity={"id": "a2", "distance": 8000, "start_date": "2026-10-20T08:00:00Z"},
+        athlete_id="ath_1",
+        athlete_name="Ath 1",
+        clubs=["club_a", "club_b"],
+    )
+    db.save_activity(
+        activity={"id": "a3", "distance": 10000, "start_date": "2026-10-22T08:00:00Z"},
+        athlete_id="ath_2",
+        athlete_name="Ath 2",
+        clubs=["club_a"],
+    )
+
+    top_two = db.query_activities_by_club("club_a", limit=2)
+    assert [row["source_activity_id"] for row in top_two] == ["a3", "a2"]
+
+    since_oct20 = db.query_activities_by_club("", start_date_utc="2026-10-20T00:00:00Z")
+    assert [row["activity_id"] for row in since_oct20] == ["a3", "a2"]
+
+    club_b = db.query_activities_by_club("club_b")
+    assert [row["source_activity_id"] for row in club_b] == ["a2"]
