@@ -1,5 +1,5 @@
 """
-backend_source.py - AWS Lambda Function URL Entrypoint & Local Dev Server.
+backend_source.py - AWS Lambda Function URL Entrypoint.
 
 Routes:
   - GET  /               -> Dashboard data (JSON)
@@ -10,18 +10,9 @@ Routes:
   - POST /webhook        -> Ingestion of real-time ACTIVITY_UPLOADED webhooks
 """
 import logging
-import sys
 import time
 import uuid
-from pathlib import Path
 from typing import Any
-
-# Ensure compatibility when packaged directly at the root of an AWS Lambda zip
-if 'api' not in sys.modules:
-    import types
-    _api_pkg = types.ModuleType('api')
-    _api_pkg.__path__ = [str(Path(__file__).resolve().parent)]
-    sys.modules['api'] = _api_pkg
 
 from api import api_config as config
 from api import auth
@@ -127,45 +118,3 @@ def process_activities(event: dict[str, Any], context: object = None) -> dict[st
     duration_ms = round((time.monotonic() - start_time) * 1000, 2)
     http_utils.log_response(method, path, response, duration_ms=duration_ms, request_id=request_id, log=logger)
     return response
-
-
-if __name__ == "__main__":
-    # Local Flask development runner
-    from flask import Flask, make_response, request
-
-    app = Flask(__name__)
-
-    @app.route("/", defaults={"path": ""}, methods=["GET", "POST", "OPTIONS"])
-    @app.route("/<path:path>", methods=["GET", "POST", "OPTIONS"])
-    def local_route(path: str):
-        full_path = "/" + path if path else "/"
-        raw_headers = {k: v for k, v in request.headers.items()}
-        raw_query = {k: v for k, v in request.args.items()}
-
-        mock_event = {
-            "rawPath": full_path,
-            "queryStringParameters": raw_query,
-            "headers": raw_headers,
-            "body": request.get_data(as_text=True),
-            "isBase64Encoded": False,
-            "requestContext": {
-                "http": {
-                    "method": request.method,
-                    "path": full_path,
-                    "sourceIp": request.remote_addr or "127.0.0.1",
-                }
-            },
-        }
-
-        res = process_activities(mock_event, None)
-        flask_res = make_response(res["body"], res["statusCode"])
-        for h_k, h_v in res.get("headers", {}).items():
-            flask_res.headers[h_k] = h_v
-        return flask_res
-
-    import os
-    host = os.environ.get("FLASK_HOST", "127.0.0.1")
-    port = int(os.environ.get("PORT", "5000"))
-    debug = os.environ.get("FLASK_DEBUG", "").strip().lower() in ("1", "true", "yes")
-    print(f"Starting local development server on http://{host}:{port} (debug={debug})...")
-    app.run(host=host, port=port, debug=debug)

@@ -52,6 +52,14 @@ jobs:
       - name: Run unit & Moto integration tests
         run: pytest tests/ -v
 
+      - name: Verify Lambda zip packaging
+        run: |
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR" function.zip' EXIT
+          zip -r function.zip api -x "*.env*" -x "*__pycache__*" -x "*.pyc"
+          unzip -q function.zip -d "$TMP_DIR"
+          (cd "$TMP_DIR" && PYTHONPATH="$TMP_DIR" python -c "import api.db, api.backend_source; assert callable(api.backend_source.process_activities)")
+
       - name: Load WireMock stubs & run OAuth integration check
         env:
           INTERVALS_OAUTH_BASE_URL: "http://localhost:8089"

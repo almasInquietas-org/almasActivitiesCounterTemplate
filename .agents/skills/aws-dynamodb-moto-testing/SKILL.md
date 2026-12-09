@@ -9,7 +9,12 @@ description: >-
 
 # AWS Lambda, DynamoDB & Moto Testing Skill
 
-## 1. DynamoDB Table Conventions (`api/db.py`)
+## 1. Package & DynamoDB Conventions (`api/db.py`)
+
+### Package-Qualified Imports & Local Dev Runner
+- Always use package-qualified imports (`from api import ...`) across `api/`, `tests/`, and `scripts/` — never add `sys.modules['api']` shims.
+- Lambda zips package `api/` intact with handler `api.backend_source.process_activities`.
+- For local HTTP development, run `python scripts/dev_server.py` (do not embed Flask runners in `api/backend_source.py`).
 
 ### Table Access Pattern
 Resolve tables via `get_athletes_table()` and `get_activities_table()` using pooled `get_dynamodb_resource()` (cached by `config.AWS_REGION`, cleared via `reset_dynamodb_resource()` in test fixtures) and `config.ATHLETES_TABLE_NAME` / `config.ACTIVITIES_TABLE_NAME`.
@@ -54,7 +59,7 @@ Resolve tables via `get_athletes_table()` and `get_activities_table()` using poo
   ```
   where `lastIncrement` is the `distance_km` of that athlete's activity with the highest `start_date`.
 
-## 3. Lambda Function URL Event Parsing (`api/backend_source.py`)
+## 3. Lambda Function URL Event Parsing (`api/backend_source.py` / `api/http_utils.py`)
 Support both AWS Lambda Function URL payload v1.0 and v2.0:
 - **HTTP Method:** `event.get('requestContext', {}).get('http', {}).get('method') or event.get('httpMethod', 'GET')`
 - **Path:** `event.get('rawPath') or event.get('path', '/')`
