@@ -1,16 +1,24 @@
 """
-auth.py - Frontend HMAC-SHA256 signature and stateless Bearer token verification.
+auth.py - Frontend HMAC-SHA256 signature, stateless Bearer tokens, and OAuth registration tokens.
 """
+import base64
 import hashlib
 import hmac
+import json
 import math
+import re
 import secrets
 import time
+from typing import Any
 from api import api_config as config
 
 _BEARER_TOKEN_DOMAIN = b"almas-bearer-token-v1"
 _MAX_TRACKED_NONCES = 10_000
 _used_nonces: dict[str, float] = {}
+
+CLUB_ID_PATTERN = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+_NAME_TOKEN_DOMAIN = b"oauth-name-token-v1"
+_STATE_TOKEN_DOMAIN = b"oauth-state-token-v1"
 
 
 def clear_tokens() -> None:
@@ -138,3 +146,129 @@ def verify_token(token: str) -> bool:
     ).hexdigest()
 
     return hmac.compare_digest(expected_sig, sig)
+
+
+def validate_club_id(club_id: str) -> str:
+    """Validate and normalize a club identifier against format and optional allowlist."""
+    cleaned = str(club_id or "").strip()
+    if not CLUB_ID_PATTERN.fullmatch(cleaned):
+        raise ValueError("Invalid club identifier")
+    allowed_clubs = getattr(config, "ALLOWED_CLUBS", None) or []
+    if allowed_clubs and cleaned not in allowed_clubs:
+        raise ValueError("Club identifier is not allowed")
+    return cleaned
+
+
+def _get_registration_signing_key(domain: bytes = _NAME_TOKEN_DOMAIN) -> bytes:
+    """Derive a fail-closed, domain-separated HMAC signing key from server secrets."""
+    secret = (
+        (config.INTERVALS_CLIENT_SECRET or "").strip()
+        or (config.API_SIGNING_SECRET or "").strip()
+        or (config.INTERVALS_WEBHOOK_SECRET or "").strip()
+    )
+    if not secret:
+        raise RuntimeError(
+            "At least one server secret (INTERVALS_CLIENT_SECRET, API_SIGNING_SECRET, "
+            "or INTERVALS_WEBHOOK_SECRET) must be configured for OAuth signing"
+        )
+    return hmac.new(secret.encode("utf-8"), domain, hashlib.sha256).digest()
+
+
+def _encode_signed_payload(payload: dict[str, Any], domain: bytes) -> str:
+    """Encode a JSON payload as unpadded base64url signed with domain-separated HMAC-SHA256."""
+    raw_json = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    payload_b64 = base64.urlsafe_b64encode(raw_json).decode("ascii").rstrip("=")
+    sig = hmac.new(
+        _get_registration_signing_key(domain),
+        payload_b64.encode("ascii"),
+        hashlib.sha256,
+    ).hexdigest()
+    return f"{payload_b64}.{sig}"
+
+
+def _decode_signed_payload(token: str, domain: bytes) -> dict[str, Any] | None:
+    """Verify and decode a signed base64url JSON payload, returning None on any failure."""
+    if not isinstance(token, str) or not token or "." not in token:
+        return None
+    parts = token.split(".")
+    if len(parts) != 2:
+        return None
+    payload_b64, sig = parts
+    if not payload_b64 or not sig:
+        return None
+
+    try:
+        signing_key = _get_registration_signing_key(domain)
+    except RuntimeError:
+        return None
+
+    expected_sig = hmac.new(
+        signing_key,
+        payload_b64.encode("ascii"),
+        hashlib.sha256,
+    ).hexdigest()
+    if not hmac.compare_digest(expected_sig, sig):
+        return None
+
+    try:
+        padded = payload_b64 + ("=" * (-len(payload_b64) % 4))
+        decoded = base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8")
+        data = json.loads(decoded)
+    except Exception:
+        return None
+
+    if not isinstance(data, dict):
+        return None
+    exp = data.get("exp")
+    if isinstance(exp, bool) or not isinstance(exp, int):
+        return None
+    if time.time() > exp:
+        return None
+    return data
+
+
+def generate_name_token(athlete_id: str, ttl_seconds: int = 1800) -> str:
+    """Generate a stateless HMAC-SHA256 token authorizing post-OAuth name submission."""
+    clean_athlete_id = str(athlete_id or "").strip()
+    if not clean_athlete_id:
+        raise ValueError("athlete_id cannot be empty")
+    return _encode_signed_payload(
+        {"sub": clean_athlete_id, "exp": int(time.time()) + ttl_seconds},
+        _NAME_TOKEN_DOMAIN,
+    )
+
+
+def verify_name_token(athlete_id: str, token: str) -> bool:
+    """Verify the stateless HMAC-SHA256 token for post-OAuth name submission."""
+    clean_athlete_id = str(athlete_id or "").strip()
+    if not clean_athlete_id:
+        return False
+    data = _decode_signed_payload(token, _NAME_TOKEN_DOMAIN)
+    return data is not None and data.get("sub") == clean_athlete_id
+
+
+def generate_oauth_state(club_id: str, ttl_seconds: int = 600) -> tuple[str, str]:
+    """Generate a signed OAuth CSRF state token and matching cookie nonce for a club."""
+    clean_club = validate_club_id(club_id)
+    nonce = secrets.token_urlsafe(24)
+    state_token = _encode_signed_payload(
+        {"club": clean_club, "nonce": nonce, "exp": int(time.time()) + ttl_seconds},
+        _STATE_TOKEN_DOMAIN,
+    )
+    return state_token, nonce
+
+
+def verify_oauth_state(state_token: str) -> tuple[str, str] | None:
+    """Verify a signed OAuth CSRF state token and return (club_id, nonce) or None."""
+    data = _decode_signed_payload(state_token, _STATE_TOKEN_DOMAIN)
+    if data is None:
+        return None
+    raw_club = data.get("club")
+    nonce = data.get("nonce")
+    if not isinstance(raw_club, str) or not isinstance(nonce, str) or not nonce.strip():
+        return None
+    try:
+        clean_club = validate_club_id(raw_club)
+    except ValueError:
+        return None
+    return clean_club, nonce

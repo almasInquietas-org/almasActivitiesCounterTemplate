@@ -317,22 +317,20 @@ def _parse_non_negative_int(
     return value
 
 
-def save_activity(
-    activity: dict,
+def normalize_activity_item(
+    activity: dict[str, Any],
     athlete_id: str,
     athlete_name: str,
     clubs: list[str],
-) -> bool:
+) -> dict[str, Any]:
     """
-    Saves an activity in ACTIVITIES_TABLE_NAME idempotently.
-    Uses ConditionExpression='attribute_not_exists(activity_id)'.
-    Returns True if newly inserted, False if already exists.
+    Canonical write-ingress boundary translating external/webhook activity payloads
+    and field aliases into the canonical DynamoDB ACTIVITY item schema.
     """
-    raw_id = activity.get("id")
+    raw_id = activity.get("id") if activity.get("id") is not None else activity.get("activity_id")
     if raw_id is None or str(raw_id).strip() == "":
         raise ValueError("Activity missing valid 'id'")
 
-    table = get_activities_table()
     activity_id = str(raw_id).strip()
 
     # Convert distance to km (Intervals.icu reports meters in 'distance')
@@ -371,7 +369,7 @@ def save_activity(
     sport_type = activity.get("sport_type") or act_type
     clean_clubs = list(dict.fromkeys(str(c).strip() for c in (clubs or []) if str(c or "").strip()))
 
-    item = {
+    return {
         "activity_id": activity_id,
         "athlete_id": str(athlete_id),
         "athlete": str(athlete_name),
@@ -387,6 +385,45 @@ def save_activity(
         "gsi_pk": make_club_gsi_pk(ALL_CLUBS_SCOPE),
         "gsi_sk": make_activity_gsi_sk(start_date, activity_id),
     }
+
+
+def resolve_canonical_activity(item: dict[str, Any]) -> dict[str, Any]:
+    """
+    Canonical read-boundary normalizer converting ACTIVITY items, CLUB_ACTIVITY
+    projections, and legacy records into a consistent canonical dictionary.
+    """
+    raw_moving_time = item.get("moving_time_seconds")
+    if raw_moving_time is None:
+        raw_moving_time = item.get("moving_time", 0)
+
+    act_type = str(item.get("type") or "")
+    return {
+        "activity_id": str(item.get("source_activity_id") or item.get("activity_id") or item.get("id") or ""),
+        "athlete_id": str(item.get("athlete_id") or item.get("athlete") or "unknown"),
+        "athlete": str(item.get("athlete") or "").strip(),
+        "clubs": list(item.get("clubs") or []),
+        "title": str(item.get("title") or item.get("name") or ""),
+        "type": act_type,
+        "sport_type": str(item.get("sport_type") or act_type),
+        "distance_km": item.get("distance_km"),
+        "moving_time_seconds": int(raw_moving_time or 0),
+        "start_date": normalize_utc_timestamp(item.get("start_date") or item.get("start_date_local") or ""),
+    }
+
+
+def save_activity(
+    activity: dict,
+    athlete_id: str,
+    athlete_name: str,
+    clubs: list[str],
+) -> bool:
+    """
+    Saves an activity in ACTIVITIES_TABLE_NAME idempotently.
+    Uses ConditionExpression='attribute_not_exists(activity_id)'.
+    Returns True if newly inserted, False if already exists.
+    """
+    item = normalize_activity_item(activity, athlete_id, athlete_name, clubs)
+    table = get_activities_table()
 
     try:
         table.put_item(
