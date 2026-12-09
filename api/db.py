@@ -6,11 +6,78 @@ from decimal import Decimal
 import math
 from typing import Any
 import boto3
+from boto3.dynamodb.conditions import Attr, Key
 from botocore.exceptions import ClientError
 from api import api_config as config
 from api.utils import normalize_utc_timestamp
 
+CLUB_DATE_INDEX_NAME = "club_date_index"
+ALL_CLUBS_SCOPE = "__ALL__"
+
+ITEM_TYPE_ACTIVITY = "ACTIVITY"
+ITEM_TYPE_CLUB_ACTIVITY = "CLUB_ACTIVITY"
+ITEM_TYPE_CLUB_SUMMARY = "CLUB_SUMMARY"
+ITEM_TYPE_ATHLETE_SUMMARY = "ATHLETE_SUMMARY"
+
+CLUB_PK_PREFIX = "CLUB#"
+SUMMARY_PK_PREFIX = "SUMMARY#CLUB#"
+ATHLETE_STATS_PK_PREFIX = "ATHSTATS#"
+
+ACTIVITY_PROJECTION_EXPRESSION = (
+    "activity_id, source_activity_id, athlete_id, athlete, clubs, title, "
+    "#t, sport_type, distance_km, moving_time_seconds, start_date, item_type"
+)
+ACTIVITY_PROJECTION_ATTR_NAMES = {"#t": "type"}
+ATHLETE_STATS_PROJECTION_EXPRESSION = "athlete_id, current_km, last_increment, latest_name"
+
 _dynamodb_resources: dict[str, Any] = {}
+
+
+def make_club_gsi_pk(club_scope: str) -> str:
+    """Return the GSI partition key for club activity queries."""
+    return f"{CLUB_PK_PREFIX}{club_scope}"
+
+
+def make_activity_gsi_sk(start_date: str, activity_id: str) -> str:
+    """Return the GSI sort key ordering activities chronologically with deterministic tie-breaking."""
+    return f"{start_date}#{activity_id}"
+
+
+def make_club_activity_pk(club_id: str, activity_id: str) -> str:
+    """Return the primary key for a per-club activity index projection item."""
+    return f"{CLUB_PK_PREFIX}{club_id}#ACT#{activity_id}"
+
+
+def make_club_summary_pk(club_scope: str) -> str:
+    """Return the primary key for a materialized club summary counter item."""
+    return f"{SUMMARY_PK_PREFIX}{club_scope}"
+
+
+def make_athlete_stats_pk(club_scope: str, athlete_id: str) -> str:
+    """Return the primary key for a materialized per-club athlete stats item."""
+    return f"{ATHLETE_STATS_PK_PREFIX}{club_scope}#{athlete_id}"
+
+
+def make_athlete_stats_gsi_pk(club_scope: str) -> str:
+    """Return the GSI partition key for querying materialized athlete stats in a club scope."""
+    return f"{ATHLETE_STATS_PK_PREFIX}{club_scope}"
+
+
+def is_canonical_activity_item(item: dict) -> bool:
+    """Return True only for canonical activity items (excluding index projections and summaries)."""
+    item_type = item.get("item_type")
+    if item_type is not None:
+        return item_type == ITEM_TYPE_ACTIVITY
+    raw_pk = str(item.get("activity_id") or "")
+    return not raw_pk.startswith((CLUB_PK_PREFIX, SUMMARY_PK_PREFIX, ATHLETE_STATS_PK_PREFIX))
+
+
+def is_missing_index_error(err: ClientError) -> bool:
+    """Return True when a DynamoDB ClientError indicates club_date_index is unavailable."""
+    return err.response.get("Error", {}).get("Code") in {"ValidationException", "ResourceNotFoundException"}
+
+
+_is_missing_index_error = is_missing_index_error
 
 
 def reset_dynamodb_resource() -> None:
@@ -302,12 +369,13 @@ def save_activity(
     title = activity.get("title") or activity.get("name") or ""
     act_type = activity.get("type") or ""
     sport_type = activity.get("sport_type") or act_type
+    clean_clubs = list(dict.fromkeys(str(c).strip() for c in (clubs or []) if str(c or "").strip()))
 
     item = {
         "activity_id": activity_id,
         "athlete_id": str(athlete_id),
         "athlete": str(athlete_name),
-        "clubs": list(clubs) if clubs else [],
+        "clubs": clean_clubs,
         "title": str(title),
         "type": str(act_type),
         "sport_type": str(sport_type),
@@ -315,6 +383,9 @@ def save_activity(
         "moving_time_seconds": moving_time_int,
         "total_elevation_gain": elevation_gain,
         "start_date": start_date,
+        "item_type": ITEM_TYPE_ACTIVITY,
+        "gsi_pk": make_club_gsi_pk(ALL_CLUBS_SCOPE),
+        "gsi_sk": make_activity_gsi_sk(start_date, activity_id),
     }
 
     try:
@@ -322,25 +393,221 @@ def save_activity(
             Item=item,
             ConditionExpression="attribute_not_exists(activity_id)",
         )
-        return True
     except ClientError as e:
         if e.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
             return False
         raise
 
+    _update_activity_indexes_and_summaries(table, item)
+    return True
 
-def get_all_activities() -> list[dict]:
-    """
-    Performs a full paginated scan of ACTIVITIES_TABLE_NAME and returns all items.
-    """
+
+def _update_club_summary(table, club_scope: str, dist_km: Decimal, now_iso: str) -> None:
+    """Atomically increment total_km and total_activities on a CLUB_SUMMARY item."""
+    table.update_item(
+        Key={"activity_id": make_club_summary_pk(club_scope)},
+        UpdateExpression=(
+            "SET item_type = :item_type, club_scope = :club_scope, updated_at = :now "
+            "ADD total_km :dist_km, total_activities :one"
+        ),
+        ExpressionAttributeValues={
+            ":item_type": ITEM_TYPE_CLUB_SUMMARY,
+            ":club_scope": club_scope,
+            ":now": now_iso,
+            ":dist_km": dist_km,
+            ":one": 1,
+        },
+    )
+
+
+def _update_athlete_summary(table, club_scope: str, item: dict[str, Any], now_iso: str) -> None:
+    """Atomically increment per-athlete distance and conditionally maintain latest increment/name."""
+    norm_athlete_id = str(item.get("athlete_id") or item.get("athlete") or "unknown")
+    clean_name = str(item.get("athlete") or "").strip()
+    has_name = bool(clean_name and clean_name != "Unknown")
+    act_key = str(item["gsi_sk"])
+    dist_km: Decimal = item["distance_km"]
+    stats_pk = make_athlete_stats_pk(club_scope, norm_athlete_id)
+
+    table.update_item(
+        Key={"activity_id": stats_pk},
+        UpdateExpression=(
+            "SET item_type = :item_type, club_scope = :club_scope, athlete_id = :athlete_id, "
+            "gsi_pk = :gsi_pk, gsi_sk = :gsi_sk, updated_at = :now, "
+            "latest_key = if_not_exists(latest_key, :act_key), "
+            "last_increment = if_not_exists(last_increment, :dist_km), "
+            "latest_name = if_not_exists(latest_name, :initial_name), "
+            "latest_named_key = if_not_exists(latest_named_key, :initial_named_key) "
+            "ADD current_km :dist_km, activity_count :one"
+        ),
+        ExpressionAttributeValues={
+            ":item_type": ITEM_TYPE_ATHLETE_SUMMARY,
+            ":club_scope": club_scope,
+            ":athlete_id": norm_athlete_id,
+            ":gsi_pk": make_athlete_stats_gsi_pk(club_scope),
+            ":gsi_sk": norm_athlete_id,
+            ":now": now_iso,
+            ":act_key": act_key,
+            ":dist_km": dist_km,
+            ":initial_name": clean_name if has_name else "Unknown",
+            ":initial_named_key": act_key if has_name else "",
+            ":one": 1,
+        },
+    )
+
+    try:
+        table.update_item(
+            Key={"activity_id": stats_pk},
+            UpdateExpression="SET latest_key = :act_key, last_increment = :dist_km, updated_at = :now",
+            ConditionExpression="latest_key < :act_key",
+            ExpressionAttributeValues={
+                ":act_key": act_key,
+                ":dist_km": dist_km,
+                ":now": now_iso,
+            },
+        )
+    except ClientError as e:
+        if e.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+            raise
+
+    if has_name:
+        try:
+            table.update_item(
+                Key={"activity_id": stats_pk},
+                UpdateExpression="SET latest_named_key = :act_key, latest_name = :athlete_name, updated_at = :now",
+                ConditionExpression="attribute_not_exists(latest_named_key) OR latest_named_key < :act_key",
+                ExpressionAttributeValues={
+                    ":act_key": act_key,
+                    ":athlete_name": clean_name,
+                    ":now": now_iso,
+                },
+            )
+        except ClientError as e:
+            if e.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                raise
+
+
+def _update_activity_indexes_and_summaries(table, item: dict[str, Any]) -> None:
+    """Write per-club GSI projections and update club/athlete materialized summaries."""
+    now_iso = datetime.now(timezone.utc).isoformat()
+    clean_clubs: list[str] = list(item.get("clubs") or [])
+    activity_id = str(item["activity_id"])
+
+    for club_id in clean_clubs:
+        table.put_item(
+            Item={
+                "activity_id": make_club_activity_pk(club_id, activity_id),
+                "source_activity_id": activity_id,
+                "item_type": ITEM_TYPE_CLUB_ACTIVITY,
+                "club_id": club_id,
+                "gsi_pk": make_club_gsi_pk(club_id),
+                "gsi_sk": item["gsi_sk"],
+                "athlete_id": item["athlete_id"],
+                "athlete": item["athlete"],
+                "clubs": clean_clubs,
+                "title": item["title"],
+                "type": item["type"],
+                "sport_type": item["sport_type"],
+                "distance_km": item["distance_km"],
+                "moving_time_seconds": item["moving_time_seconds"],
+                "start_date": item["start_date"],
+            }
+        )
+
+    for club_scope in (ALL_CLUBS_SCOPE, *clean_clubs):
+        _update_club_summary(table, club_scope, item["distance_km"], now_iso)
+        _update_athlete_summary(table, club_scope, item, now_iso)
+
+
+def get_club_summary(club_filter: str = "") -> dict | None:
+    """Fetch materialized CLUB_SUMMARY item in O(1) via GetItem."""
     table = get_activities_table()
-    items = []
-    response = table.scan()
+    scope = (club_filter or "").strip() or ALL_CLUBS_SCOPE
+    response = table.get_item(Key={"activity_id": make_club_summary_pk(scope)})
+    return response.get("Item")
+
+
+def query_athlete_stats_by_club(club_filter: str = "") -> list[dict]:
+    """Query materialized ATHLETE_SUMMARY items for a club scope via club_date_index."""
+    table = get_activities_table()
+    scope = (club_filter or "").strip() or ALL_CLUBS_SCOPE
+    query_kwargs: dict[str, Any] = {
+        "IndexName": CLUB_DATE_INDEX_NAME,
+        "KeyConditionExpression": Key("gsi_pk").eq(make_athlete_stats_gsi_pk(scope)),
+        "ProjectionExpression": ATHLETE_STATS_PROJECTION_EXPRESSION,
+    }
+    items: list[dict] = []
+    response = table.query(**query_kwargs)
     items.extend(response.get("Items", []))
 
     while "LastEvaluatedKey" in response:
-        response = table.scan(ExclusiveStartKey=response["LastEvaluatedKey"])
+        response = table.query(**{**query_kwargs, "ExclusiveStartKey": response["LastEvaluatedKey"]})
         items.extend(response.get("Items", []))
+
+    return items
+
+
+def query_activities_by_club(
+    club_filter: str = "",
+    *,
+    start_date_utc: str = "",
+    limit: int | None = None,
+) -> list[dict]:
+    """Query activities for a club scope ordered by descending start_date via club_date_index."""
+    table = get_activities_table()
+    scope = (club_filter or "").strip() or ALL_CLUBS_SCOPE
+    key_expr = Key("gsi_pk").eq(make_club_gsi_pk(scope))
+    if start_date_utc:
+        key_expr = key_expr & Key("gsi_sk").gte(start_date_utc)
+
+    query_kwargs: dict[str, Any] = {
+        "IndexName": CLUB_DATE_INDEX_NAME,
+        "KeyConditionExpression": key_expr,
+        "ScanIndexForward": False,
+        "ProjectionExpression": ACTIVITY_PROJECTION_EXPRESSION,
+        "ExpressionAttributeNames": ACTIVITY_PROJECTION_ATTR_NAMES,
+    }
+    if limit is not None and limit > 0:
+        query_kwargs["Limit"] = limit
+
+    items: list[dict] = []
+    response = table.query(**query_kwargs)
+    items.extend(response.get("Items", []))
+
+    while "LastEvaluatedKey" in response:
+        if limit is not None and limit > 0 and len(items) >= limit:
+            break
+        paginated_kwargs = {**query_kwargs, "ExclusiveStartKey": response["LastEvaluatedKey"]}
+        if limit is not None and limit > 0:
+            paginated_kwargs["Limit"] = max(1, limit - len(items))
+        response = table.query(**paginated_kwargs)
+        items.extend(response.get("Items", []))
+
+    if limit is not None and limit > 0:
+        return items[:limit]
+    return items
+
+
+def get_all_activities(*, projected: bool = False) -> list[dict]:
+    """
+    Performs a paginated scan of ACTIVITIES_TABLE_NAME and returns canonical activity items.
+    Excludes GSI projection and materialized summary items; optionally projects dashboard fields.
+    """
+    table = get_activities_table()
+    scan_kwargs: dict[str, Any] = {
+        "FilterExpression": Attr("item_type").not_exists() | Attr("item_type").eq(ITEM_TYPE_ACTIVITY),
+    }
+    if projected:
+        scan_kwargs["ProjectionExpression"] = ACTIVITY_PROJECTION_EXPRESSION
+        scan_kwargs["ExpressionAttributeNames"] = ACTIVITY_PROJECTION_ATTR_NAMES
+
+    items = []
+    response = table.scan(**scan_kwargs)
+    items.extend(item for item in response.get("Items", []) if is_canonical_activity_item(item))
+
+    while "LastEvaluatedKey" in response:
+        response = table.scan(**{**scan_kwargs, "ExclusiveStartKey": response["LastEvaluatedKey"]})
+        items.extend(item for item in response.get("Items", []) if is_canonical_activity_item(item))
 
     return items
 

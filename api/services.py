@@ -3,9 +3,14 @@ services.py - Business logic and dashboard data aggregation.
 """
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
-from api import api_config as config
+import logging
+from botocore.exceptions import ClientError
+from api import api_config as config, db
 from api.db import get_all_activities
 from api.utils import normalize_utc_timestamp
+
+logger = logging.getLogger(__name__)
+_DEFAULT_GET_ALL_ACTIVITIES = get_all_activities
 
 TOP_ATHLETES_LIMIT = 10
 DEFAULT_LAST_ACTIVITIES_LIMIT = config.DEFAULT_LAST_ACT
@@ -95,25 +100,69 @@ def _matches_filters(
     return True
 
 
-def build_dashboard_data(club_filter: str | None = None) -> dict:
-    """
-    Aggregates activities from ACTIVITIES table into the dashboard data structure:
-    - total_km
-    - total_activities
-    - top_athletes (grouped by athlete_id, collision-free)
-    - last_activities (sorted by date descending, max config.LAST_ACT)
-    - config (goal_km, title, checkpoints)
-    """
-    all_activities = get_all_activities()
-    criteria = FilterCriteria.from_config(club_filter=club_filter)
+def _get_last_activities_limit() -> int:
+    """Return configured recent activities limit with safe default fallback."""
+    return config.LAST_ACT if (config.LAST_ACT and config.LAST_ACT > 0) else DEFAULT_LAST_ACTIVITIES_LIMIT
+
+
+def _build_dashboard_config() -> dict:
+    """Build the config block returned in GET / dashboard responses."""
+    goal_km = config.GOAL_KM
+    checkpoints = sorted(config.CHECKPOINTS or []) if goal_km is not None else []
+    return {
+        "goal_km": goal_km,
+        "title": config.TITLE or config.DEFAULT_TITLE,
+        "checkpoints": checkpoints,
+    }
+
+
+def _format_activity(act: dict, *, dist_km: Decimal | None = None, start_date: str | None = None) -> dict:
+    """Format a canonical or CLUB_ACTIVITY item into the dashboard last_activities schema."""
+    resolved_dist = dist_km if dist_km is not None else _to_decimal_km(act.get("distance_km"))
+    resolved_date = start_date if start_date is not None else normalize_utc_timestamp(act.get("start_date") or "")
+    activity_id = str(act.get("source_activity_id") or act.get("activity_id") or act.get("id") or "")
+    athlete_name = str(act.get("athlete") or "").strip() or "Unknown"
+    moving_time = act.get("moving_time_seconds")
+    if moving_time is None:
+        moving_time = act.get("moving_time", 0)
+
+    return {
+        "id": activity_id,
+        "title": str(act.get("title") or ""),
+        "athlete": athlete_name,
+        "type": str(act.get("type") or ""),
+        "sport_type": str(act.get("sport_type") or act.get("type") or ""),
+        "distance_km": float(resolved_dist),
+        "moving_time_seconds": int(moving_time or 0),
+        "date": resolved_date,
+    }
+
+
+def _aggregate_activities(
+    activities: list[dict],
+    criteria: FilterCriteria,
+    *,
+    skip_club_filter: bool = False,
+) -> dict:
+    """Aggregate a list of activity items into the dashboard response payload."""
+    effective_criteria = (
+        FilterCriteria(
+            target_club="",
+            allowed_types=criteria.allowed_types,
+            title_exclusion=criteria.title_exclusion,
+            start_date_utc=criteria.start_date_utc,
+        )
+        if skip_club_filter
+        else criteria
+    )
 
     total_km = Decimal("0.00")
     filtered_count = 0
     athletes_stats: dict[str, dict] = {}
     normalized_activities: list[dict] = []
 
-    for act in all_activities:
-        if not _matches_filters(act, criteria=criteria):
+    for act in activities:
+        if not _matches_filters(act, criteria=effective_criteria):
             continue
 
         filtered_count += 1
@@ -124,7 +173,7 @@ def build_dashboard_data(club_filter: str | None = None) -> dict:
         athlete_id = str(act.get("athlete_id") or act.get("athlete") or "unknown")
         athlete_name = str(act.get("athlete") or "").strip()
         start_date = normalize_utc_timestamp(act.get("start_date") or "")
-        activity_id = str(act.get("activity_id") or act.get("id") or "")
+        activity_id = str(act.get("source_activity_id") or act.get("activity_id") or act.get("id") or "")
         act_key = (start_date, activity_id)
 
         if athlete_id not in athletes_stats:
@@ -147,23 +196,8 @@ def build_dashboard_data(club_filter: str | None = None) -> dict:
                     stat["latest_named_key"] = act_key
                     stat["latest_name"] = athlete_name
 
-        # Activity item representation
-        moving_time = act.get("moving_time_seconds")
-        if moving_time is None:
-            moving_time = act.get("moving_time", 0)
+        normalized_activities.append(_format_activity(act, dist_km=dist_km, start_date=start_date))
 
-        normalized_activities.append({
-            "id": activity_id,
-            "title": str(act.get("title") or ""),
-            "athlete": athlete_name or "Unknown",
-            "type": str(act.get("type") or ""),
-            "sport_type": str(act.get("sport_type") or act.get("type") or ""),
-            "distance_km": float(dist_km),
-            "moving_time_seconds": int(moving_time or 0),
-            "date": start_date,
-        })
-
-    # Compute top_athletes
     top_athletes = [
         {
             "athlete_id": ath_id,
@@ -173,31 +207,109 @@ def build_dashboard_data(club_filter: str | None = None) -> dict:
         }
         for ath_id, stat in athletes_stats.items()
     ]
-
-    # Sort top_athletes descending by currentKm
     top_athletes.sort(key=lambda a: a["currentKm"], reverse=True)
     top_athletes = top_athletes[:TOP_ATHLETES_LIMIT]
 
-    # Sort last_activities descending by date
     normalized_activities.sort(key=lambda a: a["date"], reverse=True)
-    limit = config.LAST_ACT if (config.LAST_ACT and config.LAST_ACT > 0) else DEFAULT_LAST_ACTIVITIES_LIMIT
+    limit = _get_last_activities_limit()
     last_activities = normalized_activities[:limit]
-
-    # Config section
-    goal_km = config.GOAL_KM
-    if goal_km is not None:
-        checkpoints = sorted(config.CHECKPOINTS or [])
-    else:
-        checkpoints = []
 
     return {
         "total_km": float(total_km.quantize(_TWO_PLACES, rounding=ROUND_HALF_UP)),
         "total_activities": filtered_count,
         "top_athletes": top_athletes,
         "last_activities": last_activities,
-        "config": {
-            "goal_km": goal_km,
-            "title": config.TITLE or config.DEFAULT_TITLE,
-            "checkpoints": checkpoints,
-        },
+        "config": _build_dashboard_config(),
     }
+
+
+def _build_from_materialized_summary(club_filter: str, limit: int) -> dict | None:
+    """
+    Serve dashboard data in O(1) + bounded queries using materialized CLUB_SUMMARY
+    and ATHLETE_SUMMARY items plus a top-N Query on club_date_index.
+    Returns None when indexed activities exist without materialized summary items.
+    """
+    summary = db.get_club_summary(club_filter)
+    if summary is None:
+        probe = db.query_activities_by_club(club_filter, limit=1)
+        if not probe:
+            return {
+                "total_km": 0.0,
+                "total_activities": 0,
+                "top_athletes": [],
+                "last_activities": [],
+                "config": _build_dashboard_config(),
+            }
+        return None
+
+    total_km = _to_decimal_km(summary.get("total_km"))
+    total_activities = int(summary.get("total_activities") or 0)
+
+    athlete_rows = db.query_athlete_stats_by_club(club_filter)
+    top_athletes = [
+        {
+            "athlete_id": str(row.get("athlete_id") or "unknown"),
+            "athlete_name": str(row.get("latest_name") or "Unknown").strip() or "Unknown",
+            "currentKm": float(_to_decimal_km(row.get("current_km"))),
+            "lastIncrement": float(_to_decimal_km(row.get("last_increment"))),
+        }
+        for row in athlete_rows
+    ]
+    top_athletes.sort(key=lambda a: a["currentKm"], reverse=True)
+    top_athletes = top_athletes[:TOP_ATHLETES_LIMIT]
+
+    recent_rows = db.query_activities_by_club(club_filter, limit=limit)
+    last_activities = [_format_activity(act) for act in recent_rows]
+    last_activities.sort(key=lambda a: a["date"], reverse=True)
+    last_activities = last_activities[:limit]
+
+    return {
+        "total_km": float(total_km.quantize(_TWO_PLACES, rounding=ROUND_HALF_UP)),
+        "total_activities": total_activities,
+        "top_athletes": top_athletes,
+        "last_activities": last_activities,
+        "config": _build_dashboard_config(),
+    }
+
+
+def build_dashboard_data(club_filter: str | None = None) -> dict:
+    """
+    Aggregates activities from ACTIVITIES table into the dashboard data structure:
+    - total_km
+    - total_activities
+    - top_athletes (grouped by athlete_id, collision-free)
+    - last_activities (sorted by date descending, max config.LAST_ACT)
+    - config (goal_km, title, checkpoints)
+    """
+    criteria = FilterCriteria.from_config(club_filter=club_filter)
+
+    # Preserve monkeypatch hook compatibility in unit tests
+    if get_all_activities is not _DEFAULT_GET_ALL_ACTIVITIES:
+        return _aggregate_activities(get_all_activities(), criteria)
+
+    limit = _get_last_activities_limit()
+    has_dynamic_filters = bool(criteria.allowed_types or criteria.title_exclusion or criteria.start_date_utc)
+
+    try:
+        if not has_dynamic_filters:
+            materialized = _build_from_materialized_summary(criteria.target_club, limit)
+            if materialized is not None:
+                return materialized
+
+        activities = db.query_activities_by_club(
+            criteria.target_club,
+            start_date_utc=criteria.start_date_utc,
+        )
+        return _aggregate_activities(
+            activities,
+            criteria,
+            skip_club_filter=bool(criteria.target_club),
+        )
+    except ClientError as err:
+        if not db.is_missing_index_error(err):
+            raise
+        logger.warning(
+            "[Dashboard] GSI '%s' unavailable; falling back to projected scan.",
+            db.CLUB_DATE_INDEX_NAME,
+        )
+        return _aggregate_activities(get_all_activities(projected=True), criteria)

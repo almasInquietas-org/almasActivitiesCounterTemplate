@@ -184,10 +184,14 @@ def seed(env: str = "dev", reset: bool = False, club: str = "almas_inquietas") -
                 }
             )
 
-    # Seed activities
+    # Seed activities + GSI projections + materialized club/athlete summaries
     print(f"🏃 Seeding {len(ACTIVITY_TEMPLATES)} activities into {activities_table.name}...")
     base_time = datetime.now(timezone.utc)
-    total_km = 0.0
+    total_km_dec = Decimal("0.00")
+    clean_club = (club or "").strip()
+    clubs_list = [clean_club] if clean_club else []
+    scopes = ("__ALL__", clean_club) if clean_club else ("__ALL__",)
+    athlete_stats: dict[str, dict] = {}
 
     with activities_table.batch_writer() as batch:
         for idx, (ath_id, title, act_type, km, time_s, elev, days_ago) in enumerate(ACTIVITY_TEMPLATES, 1):
@@ -199,14 +203,16 @@ def seed(env: str = "dev", reset: bool = False, club: str = "almas_inquietas") -
             ).strftime("%Y-%m-%dT%H:%M:%S")
             act_id = f"demo_act_{idx:04d}"
             dist_decimal = Decimal(str(round(km, 2)))
-            total_km += km
+            total_km_dec += dist_decimal
+            athlete_name = athlete_map.get(ath_id, "Unknown")
+            gsi_sk = f"{act_date}Z#{act_id}"
 
             batch.put_item(
                 Item={
                     "activity_id": act_id,
                     "athlete_id": ath_id,
-                    "athlete": athlete_map.get(ath_id, "Unknown"),
-                    "clubs": [club],
+                    "athlete": athlete_name,
+                    "clubs": clubs_list,
                     "title": title,
                     "type": act_type,
                     "sport_type": act_type,
@@ -214,9 +220,85 @@ def seed(env: str = "dev", reset: bool = False, club: str = "almas_inquietas") -
                     "moving_time_seconds": int(time_s),
                     "total_elevation_gain": Decimal(str(elev)),
                     "start_date": act_date,
+                    "item_type": "ACTIVITY",
+                    "gsi_pk": "CLUB#__ALL__",
+                    "gsi_sk": gsi_sk,
                 }
             )
 
+            if clean_club:
+                batch.put_item(
+                    Item={
+                        "activity_id": f"CLUB#{clean_club}#ACT#{act_id}",
+                        "source_activity_id": act_id,
+                        "item_type": "CLUB_ACTIVITY",
+                        "club_id": clean_club,
+                        "gsi_pk": f"CLUB#{clean_club}",
+                        "gsi_sk": gsi_sk,
+                        "athlete_id": ath_id,
+                        "athlete": athlete_name,
+                        "clubs": clubs_list,
+                        "title": title,
+                        "type": act_type,
+                        "sport_type": act_type,
+                        "distance_km": dist_decimal,
+                        "moving_time_seconds": int(time_s),
+                        "start_date": act_date,
+                    }
+                )
+
+            has_name = bool(athlete_name and athlete_name != "Unknown")
+            stat = athlete_stats.get(ath_id)
+            if stat is None:
+                athlete_stats[ath_id] = {
+                    "current_km": dist_decimal,
+                    "activity_count": 1,
+                    "latest_key": gsi_sk,
+                    "last_increment": dist_decimal,
+                    "latest_name": athlete_name if has_name else "Unknown",
+                    "latest_named_key": gsi_sk if has_name else "",
+                }
+            else:
+                stat["current_km"] += dist_decimal
+                stat["activity_count"] += 1
+                if gsi_sk > stat["latest_key"]:
+                    stat["latest_key"] = gsi_sk
+                    stat["last_increment"] = dist_decimal
+                if has_name and gsi_sk > stat["latest_named_key"]:
+                    stat["latest_named_key"] = gsi_sk
+                    stat["latest_name"] = athlete_name
+
+        for scope in scopes:
+            batch.put_item(
+                Item={
+                    "activity_id": f"SUMMARY#CLUB#{scope}",
+                    "item_type": "CLUB_SUMMARY",
+                    "club_scope": scope,
+                    "total_km": total_km_dec,
+                    "total_activities": len(ACTIVITY_TEMPLATES),
+                    "updated_at": now_iso,
+                }
+            )
+            for ath_id, stat in athlete_stats.items():
+                batch.put_item(
+                    Item={
+                        "activity_id": f"ATHSTATS#{scope}#{ath_id}",
+                        "item_type": "ATHLETE_SUMMARY",
+                        "club_scope": scope,
+                        "athlete_id": ath_id,
+                        "gsi_pk": f"ATHSTATS#{scope}",
+                        "gsi_sk": ath_id,
+                        "current_km": stat["current_km"],
+                        "activity_count": stat["activity_count"],
+                        "latest_key": stat["latest_key"],
+                        "last_increment": stat["last_increment"],
+                        "latest_name": stat["latest_name"],
+                        "latest_named_key": stat["latest_named_key"],
+                        "updated_at": now_iso,
+                    }
+                )
+
+    total_km = float(total_km_dec)
     print(f"✨ Successfully seeded {len(DEMO_ATHLETES)} athletes and {len(ACTIVITY_TEMPLATES)} activities ({total_km:.1f} total km).")
     return {
         "athletes_count": len(DEMO_ATHLETES),

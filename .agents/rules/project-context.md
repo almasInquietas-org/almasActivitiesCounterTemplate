@@ -21,8 +21,9 @@ Full architecture and API contracts are defined in `MIGRATION_PLAN.md`, and the 
    - Never hardcode table names or the Intervals.icu OAuth base URL. Always read `config.ATHLETES_TABLE_NAME`, `config.ACTIVITIES_TABLE_NAME`, and `config.INTERVALS_OAUTH_BASE_URL` from `api/api_config.py`.
    - All AWS resources live in `eu-north-1` separated by suffixes (`_DEV`, `_PRE`, `_PROD`).
 5. **Branch Protection & Git Discipline:**
-   - `master` (`PROD`) and `pre` (`PRE`) are protected branches. Never push directly to `master`.
+   - `main` (`PROD`) and `pre` (`PRE`) are protected branches. Never push directly to `main`.
    - Implement each Agile story on an isolated branch (`feature/story-<N>-<short-name>`).
 6. **Verification Before Completion:**
-   - Never mark a story or task complete without running `pytest tests/ -v` in the terminal and confirming 100% of tests pass.
+   - Never mark a story or task complete without running `pytest tests/ -v` (or `pytest tests/ -q --tb=short`) in the terminal and confirming 100% of tests pass.
+   - Whenever `frontend/` files are modified, also run `npm --prefix frontend run lint`, `npm --prefix frontend test`, and `npm --prefix frontend run build` and confirm all pass.
    - Keep `frontend/` backward-compatible with the `GET /` and `POST /auth/token` contracts defined in Section 6 of `MIGRATION_PLAN.md`.

@@ -35,8 +35,12 @@ aws dynamodb create-table \
 
 aws dynamodb create-table \
   --table-name ACTIVITIES_PRE \
-  --attribute-definitions AttributeName=activity_id,AttributeType=S \
+  --attribute-definitions \
+    AttributeName=activity_id,AttributeType=S \
+    AttributeName=gsi_pk,AttributeType=S \
+    AttributeName=gsi_sk,AttributeType=S \
   --key-schema AttributeName=activity_id,KeyType=HASH \
+  --global-secondary-indexes '[{"IndexName":"club_date_index","KeySchema":[{"AttributeName":"gsi_pk","KeyType":"HASH"},{"AttributeName":"gsi_sk","KeyType":"RANGE"}],"Projection":{"ProjectionType":"ALL"}}]' \
   --billing-mode PAY_PER_REQUEST \
   --region eu-north-1
 
@@ -50,10 +54,33 @@ aws dynamodb create-table \
 
 aws dynamodb create-table \
   --table-name ACTIVITIES_PROD \
-  --attribute-definitions AttributeName=activity_id,AttributeType=S \
+  --attribute-definitions \
+    AttributeName=activity_id,AttributeType=S \
+    AttributeName=gsi_pk,AttributeType=S \
+    AttributeName=gsi_sk,AttributeType=S \
   --key-schema AttributeName=activity_id,KeyType=HASH \
+  --global-secondary-indexes '[{"IndexName":"club_date_index","KeySchema":[{"AttributeName":"gsi_pk","KeyType":"HASH"},{"AttributeName":"gsi_sk","KeyType":"RANGE"}],"Projection":{"ProjectionType":"ALL"}}]' \
   --billing-mode PAY_PER_REQUEST \
   --region eu-north-1
+```
+
+If `ACTIVITIES_PRE` or `ACTIVITIES_PROD` already exists without `club_date_index`, add the GSI online and run the idempotent backfill script:
+
+```bash
+# 1. Add club_date_index GSI to an existing table (PRE or PROD)
+aws dynamodb update-table \
+  --table-name ACTIVITIES_PRE \
+  --attribute-definitions AttributeName=gsi_pk,AttributeType=S AttributeName=gsi_sk,AttributeType=S \
+  --global-secondary-index-updates '[{"Create":{"IndexName":"club_date_index","KeySchema":[{"AttributeName":"gsi_pk","KeyType":"HASH"},{"AttributeName":"gsi_sk","KeyType":"RANGE"}],"Projection":{"ProjectionType":"ALL"}}}]' \
+  --region eu-north-1
+
+# 2. Ensure Lambda execution roles allow dynamodb:Query on:
+#    arn:aws:dynamodb:eu-north-1:<account-id>:table/ACTIVITIES_<ENV>/index/club_date_index
+
+# 3. Preview and execute idempotent backfill for GSI keys & materialized summaries
+python scripts/backfill_activities_gsi.py --env pre --dry-run
+python scripts/backfill_activities_gsi.py --env pre
+python scripts/backfill_activities_gsi.py --env prod
 ```
 
 ### 2.2 AWS Lambda Functions (`ClubCounterAPI-PRE` & `ClubCounterAPI-PROD`)

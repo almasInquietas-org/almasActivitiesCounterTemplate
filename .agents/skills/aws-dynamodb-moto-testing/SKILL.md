@@ -12,7 +12,7 @@ description: >-
 ## 1. DynamoDB Table Conventions (`api/db.py`)
 
 ### Table Access Pattern
-Resolve tables via a helper or module-level `boto3.resource('dynamodb', region_name=config.AWS_REGION)` using `config.ATHLETES_TABLE_NAME` and `config.ACTIVITIES_TABLE_NAME`.
+Resolve tables via `get_athletes_table()` and `get_activities_table()` using pooled `get_dynamodb_resource()` (cached by `config.AWS_REGION`, cleared via `reset_dynamodb_resource()` in test fixtures) and `config.ATHLETES_TABLE_NAME` / `config.ACTIVITIES_TABLE_NAME`.
 
 ### Table 1: `ATHLETES_<ENV>` (PK: `athlete_id` [String])
 - **Upsert Athlete & Club Membership (`save_athlete`):**
@@ -22,14 +22,25 @@ Resolve tables via a helper or module-level `boto3.resource('dynamodb', region_n
   - Use `table.get_item(Key={'athlete_id': str(athlete_id)})` for $O(1)$ retrieval during webhook ingestion.
   - Return `response.get('Item')` (or `None` if not found).
 
-### Table 2: `ACTIVITIES_<ENV>` (PK: `activity_id` [String])
+### Table 2: `ACTIVITIES_<ENV>` (PK: `activity_id` [String], GSI: `club_date_index`)
+- **GSI Schema (`club_date_index`):**
+  - Partition key: `gsi_pk` (`S`), Sort key: `gsi_sk` (`S`), Projection: `ALL`.
+- **Single-Table Item Types (`item_type`):**
+  1. `ACTIVITY` (`activity_id = "<id>"`): Canonical activity record. Indexed under `gsi_pk = "CLUB#__ALL__"`, `gsi_sk = "<start_date>#<activity_id>"`.
+  2. `CLUB_ACTIVITY` (`activity_id = "CLUB#<club_id>#ACT#<activity_id>"`, `source_activity_id = "<activity_id>"`): Per-club GSI projection (`gsi_pk = "CLUB#<club_id>"`, `gsi_sk = "<start_date>#<activity_id>"`). Always resolve canonical ID via `source_activity_id` or `activity_id` in `services.py`.
+  3. `CLUB_SUMMARY` (`activity_id = "SUMMARY#CLUB#<scope>"`, no `gsi_pk` so sparse GSI excludes it): Atomic `ADD total_km, total_activities` counters for `__ALL__` and each club.
+  4. `ATHLETE_SUMMARY` (`activity_id = "ATHSTATS#<scope>#<athlete_id>"`, `gsi_pk = "ATHSTATS#<scope>"`, `gsi_sk = "<athlete_id>"`): Atomic `ADD current_km, activity_count` plus conditional `latest_key < :act_key` updates for `last_increment` and `latest_named_key < :act_key` updates for `latest_name`.
 - **Numeric Types in DynamoDB:**
   - `boto3` rejects Python `float` types. Always convert floats via `Decimal(str(round(val, 2)))`.
   - Distance from Intervals.icu is in **meters**; convert to km via `Decimal(str(round(distance_meters / 1000, 2)))`.
 - **Idempotent Activity Insert (`save_activity`):**
-  - Always use `ConditionExpression='attribute_not_exists(activity_id)'`.
-  - Catch `botocore.exceptions.ClientError` where `e.response['Error']['Code'] == 'ConditionalCheckFailedException'` and return `False` (duplicate webhook delivery).
+  - Always use `ConditionExpression='attribute_not_exists(activity_id)'` on the canonical `ACTIVITY` item first.
+  - Catch `botocore.exceptions.ClientError` where `e.response['Error']['Code'] == 'ConditionalCheckFailedException'` and return `False` **before** writing `CLUB_ACTIVITY` projections or incrementing `CLUB_SUMMARY` / `ATHLETE_SUMMARY`.
   - Return `True` when newly inserted.
+- **Scalable 3-Tier Read Path (`api/services.py`):**
+  1. **Tier 1 (Unfiltered `GET /` or `?club=<id>` without `START_DATE`/`ACT_TYPE_FILTER`/`ACT_TITLE_FILTER`):** `O(1)` `get_club_summary` (`GetItem`) + `query_athlete_stats_by_club` (`Query`) + `query_activities_by_club(..., limit=LAST_ACT)` (`Query`, `ScanIndexForward=False`).
+  2. **Tier 2 (Dynamic filters active or indexed items missing summaries):** `query_activities_by_club` on `club_date_index` (applying `Key("gsi_sk").gte(start_date_utc)` when `START_DATE` is set).
+  3. **Tier 3 (Legacy fallback if `club_date_index` raises `ValidationException`/`ResourceNotFoundException`):** `get_all_activities(projected=True)` using `ProjectionExpression` with `#t` aliased to reserved word `type`, and `FilterExpression` excluding projection/summary items.
 
 ## 2. Collision-Free Athlete Ranking (`api/services.py`)
 - Group athlete statistics by `item.get('athlete_id')` (fallback to `item.get('athlete')` only if `athlete_id` is absent) so two athletes with the same display name never merge on the leaderboard.
@@ -54,4 +65,4 @@ Support both AWS Lambda Function URL payload v1.0 and v2.0:
 
 ## 4. Pytest + Moto Fixture Pattern (`tests/conftest.py`)
 - Set dummy AWS credentials via `os.environ` (`AWS_ACCESS_KEY_ID='testing'`, `AWS_SECRET_ACCESS_KEY='testing'`, `AWS_DEFAULT_REGION='eu-north-1'`) **before** importing `api` modules.
-- Use `with mock_aws():` (from `moto`) to create both `config.ATHLETES_TABLE_NAME` (`KeySchema=[{'AttributeName': 'athlete_id', 'KeyType': 'HASH'}]`) and `config.ACTIVITIES_TABLE_NAME` (`KeySchema=[{'AttributeName': 'activity_id', 'KeyType': 'HASH'}]`) with `BillingMode='PAY_PER_REQUEST'`.
+- Use `with mock_aws():` (from `moto`) to create both `config.ATHLETES_TABLE_NAME` (`KeySchema=[{'AttributeName': 'athlete_id', 'KeyType': 'HASH'}]`) and `config.ACTIVITIES_TABLE_NAME` (`KeySchema=[{'AttributeName': 'activity_id', 'KeyType': 'HASH'}]`, plus `GlobalSecondaryIndexes` for `club_date_index` on `gsi_pk` [HASH] and `gsi_sk` [RANGE] with `ProjectionType='ALL'`) using `BillingMode='PAY_PER_REQUEST'`.
