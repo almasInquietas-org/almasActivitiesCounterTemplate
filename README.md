@@ -84,8 +84,8 @@ python scripts/backfill_activities_gsi.py --env prod
 ```
 
 ### 2.2 AWS Lambda Functions (`ClubCounterAPI-PRE` & `ClubCounterAPI-PROD`)
-- **Runtime:** Python 3.12 (`backend_source.process_activities` handler)
-- **Packaging:** Zero third-party dependencies (uses Python stdlib + built-in `boto3`), zipped from `api/` excluding `.env*` and `__pycache__`.
+- **Runtime:** Python 3.12 (`api.backend_source.process_activities` handler)
+- **Packaging:** Zero third-party dependencies (uses Python stdlib + built-in `boto3`), packaged with the `api/` directory intact (`zip -r function.zip api -x "*.env*" -x "*__pycache__*" -x "*.pyc"`). `.github/workflows/_deploy-lambda.yaml` runs `aws lambda update-function-configuration --handler api.backend_source.process_activities` before `update-function-code --publish` (requires `lambda:UpdateFunctionConfiguration` in the deploy IAM policy, or run the handler update once manually on `ClubCounterAPI-PRE` and `ClubCounterAPI-PROD`).
 - **Environment Variables:**
 
 | Variable | Default | `ClubCounterAPI-PRE` (`PRE`) | `ClubCounterAPI-PROD` (`PROD`) |
@@ -159,6 +159,9 @@ Connect the repository to **Vercel** with Root Directory set to `frontend`. The 
 # Run full unit & Moto test suite
 pytest tests/ -v
 
+# Run local Flask dev server (defaults to http://127.0.0.1:5000)
+python scripts/dev_server.py
+
 # Start local WireMock on http://localhost:8089
 docker compose -f mocks/docker-compose.yml up -d
 ```
@@ -185,7 +188,8 @@ During the live call:
 ## 6. Backend Module Architecture & API Schema Contract
 
 ### 6.1 Focused `api/` Modules
-- `api/backend_source.py`: AWS Lambda Function URL entrypoint (`process_activities`) and local Flask development runner.
+- `api/backend_source.py`: AWS Lambda Function URL entrypoint (`api.backend_source.process_activities`).
+- `scripts/dev_server.py`: Local Flask development runner forwarding HTTP requests to `process_activities`.
 - `api/handlers.py`: Route handlers (`handle_oauth_start`, `handle_oauth_callback`, `handle_oauth_name`, `handle_webhook`, `handle_auth_token`, `handle_dashboard`).
 - `api/http_utils.py`: Lambda v1/v2 event parsing, fail-closed CORS headers, JSON/HTML response builders, cookie/HTTPS helpers, and redacted CloudWatch logging.
 - `api/auth.py`: Stateless HMAC-SHA256 handshake/Bearer verification, club ID validation, OAuth CSRF `state` tokens, and post-OAuth name submission tokens.

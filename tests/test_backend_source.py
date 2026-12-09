@@ -990,13 +990,21 @@ def test_http_500_sanitizes_internal_exception_details(dynamodb_mock, monkeypatc
 
 def test_flask_dev_server_defaults_to_localhost_and_debug_off():
     from pathlib import Path
+    from scripts.dev_server import resolve_server_config
 
-    source = Path("api/backend_source.py").read_text(encoding="utf-8")
-    main_block = source.split('if __name__ == "__main__":', 1)[1]
-    assert 'host="0.0.0.0"' not in main_block
-    assert "debug=True" not in main_block
-    assert 'os.environ.get("FLASK_HOST", "127.0.0.1")' in main_block
-    assert "FLASK_DEBUG" in main_block
+    backend_source = Path("api/backend_source.py").read_text(encoding="utf-8")
+    assert "sys.modules['api']" not in backend_source
+    assert 'sys.modules["api"]' not in backend_source
+    assert "from flask" not in backend_source
+    assert 'if __name__ == "__main__":' not in backend_source
+
+    dev_server_source = Path("scripts/dev_server.py").read_text(encoding="utf-8")
+    assert 'host="0.0.0.0"' not in dev_server_source
+    assert "debug=True" not in dev_server_source
+    assert resolve_server_config({}) == ("127.0.0.1", 5000, False)
+    assert resolve_server_config(
+        {"FLASK_HOST": "0.0.0.0", "PORT": "5050", "FLASK_DEBUG": "true"}
+    ) == ("0.0.0.0", 5050, True)
 
 
 def test_options_and_webhook_bypass_rate_limit(dynamodb_mock, monkeypatch):

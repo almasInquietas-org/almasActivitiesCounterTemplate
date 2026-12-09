@@ -102,6 +102,8 @@ def test_ci_qa_workflow_steps_cover_gitleaks_python_wiremock_and_frontend():
     run_blocks = "\n".join(s.get("run", "") for s in steps)
     assert "pip install -r requirements-dev.txt" in run_blocks
     assert "pytest tests/ -v" in run_blocks
+    assert "zip -r function.zip api" in run_blocks
+    assert "import api.db, api.backend_source" in run_blocks
     assert "curl -fsS -X POST http://localhost:8089/__admin/mappings/import" in run_blocks
     assert "exchange_code_for_token" in run_blocks
 
@@ -135,12 +137,15 @@ def test_reusable_lambda_deploy_workflow_structure():
     run_blocks = "\n".join(s.get("run", "") for s in job["steps"])
     assert "pip install -r requirements-dev.txt" in run_blocks
     assert "pytest tests/ -v" in run_blocks
-    assert "cd api" in run_blocks
-    assert "zip -r ../function.zip ." in run_blocks
+    assert "cd api" not in run_blocks
+    assert "zip -r function.zip api" in run_blocks
+    assert "import api.db, api.backend_source" in run_blocks
     assert "*.env*" in run_blocks
     assert "*__pycache__*" in run_blocks
     assert "pip install -t" not in run_blocks
     assert "--target" not in run_blocks
+    assert "aws lambda update-function-configuration" in run_blocks
+    assert "api.backend_source.process_activities" in run_blocks
     assert "aws lambda update-function-code" in run_blocks
     assert "--publish" in run_blocks
     assert "function-updated-v2" in run_blocks
@@ -198,6 +203,18 @@ def test_seed_pre_workflow_is_manual_only_and_serialized():
     assert "python scripts/seed_demo_data.py --env pre" in run_blocks
 
 
+def test_backend_source_has_no_sys_modules_shim_or_flask_dev_server():
+    """Verify api/backend_source.py omits sys.modules hacks and Flask runner, extracted to scripts/dev_server.py."""
+    from scripts.dev_server import resolve_server_config
+
+    backend_source = _read_file(os.path.join("api", "backend_source.py"))
+    assert "sys.modules" not in backend_source
+    assert "flask" not in backend_source.lower()
+    assert 'if __name__ == "__main__":' not in backend_source
+
+    assert resolve_server_config({}) == ("127.0.0.1", 5000, False)
+
+
 # ---------------------------------------------------------------------------
 # README.md Documentation & Secret Hygiene
 # ---------------------------------------------------------------------------
@@ -208,6 +225,8 @@ def test_readme_documents_branch_protection_vercel_aws_and_demo_playbook():
     assert "main" in content
     assert "ci-qa" in content
     assert "branch protection" in content.lower() or "protected" in content.lower()
+    assert "api.backend_source.process_activities" in content
+    assert "scripts/dev_server.py" in content
 
     assert "Vercel" in content
     assert "PRE" in content

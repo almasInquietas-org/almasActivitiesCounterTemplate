@@ -16,3 +16,11 @@ Both `ClubCounterAPI-PRE` and `ClubCounterAPI-PROD` execution roles require:
 - Activities GSI (`club_date_index`): `dynamodb:Query` on:
   - `arn:aws:dynamodb:eu-north-1:137972146837:table/ACTIVITIES_PRE/index/club_date_index`
   - `arn:aws:dynamodb:eu-north-1:137972146837:table/ACTIVITIES_PROD/index/club_date_index`
+
+## Lambda Handler & Packaging Cutover
+- **Handler:** `api.backend_source.process_activities`
+- **Package structure:** Zip the `api/` directory intact from the repo root so Python resolves `api.*` package imports natively without `sys.modules` shims:
+  ```bash
+  zip -r function.zip api -x "*.env*" -x "*__pycache__*" -x "*.pyc"
+  ```
+- **Cutover & IAM (`ClubCounterAPI-PRE` / `ClubCounterAPI-PROD`):** `.github/workflows/_deploy-lambda.yaml` runs `aws lambda update-function-configuration --handler api.backend_source.process_activities` before `update-function-code --publish`, so the CI/CD deploy role requires `lambda:UpdateFunctionConfiguration` (or perform the handler update once manually via AWS CLI/Console for both functions).
