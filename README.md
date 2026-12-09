@@ -179,3 +179,24 @@ During the live call:
    python scripts/simulate_webhook.py --env pre --athlete-id i_demo_01 --km 15.4 --type Run
    ```
    Refresh or observe the `PRE` dashboard as total kilometers, recent activities, and leaderboard rankings update immediately.
+
+---
+
+## 6. Backend Module Architecture & API Schema Contract
+
+### 6.1 Focused `api/` Modules
+- `api/backend_source.py`: AWS Lambda Function URL entrypoint (`process_activities`) and local Flask development runner.
+- `api/handlers.py`: Route handlers (`handle_oauth_start`, `handle_oauth_callback`, `handle_oauth_name`, `handle_webhook`, `handle_auth_token`, `handle_dashboard`).
+- `api/http_utils.py`: Lambda v1/v2 event parsing, fail-closed CORS headers, JSON/HTML response builders, cookie/HTTPS helpers, and redacted CloudWatch logging.
+- `api/auth.py`: Stateless HMAC-SHA256 handshake/Bearer verification, club ID validation, OAuth CSRF `state` tokens, and post-OAuth name submission tokens.
+- `api/intervals_oauth.py`: Zero-dependency `urllib.request` OAuth token-exchange client (`exchange_code_for_token`).
+- `api/templates.py`: XSS-escaped HTML confirmation/form/error renderers (`render_oauth_name_form`, `render_oauth_success`, `render_oauth_error`).
+- `api/db.py`: Pooled DynamoDB access layer and canonical activity schema normalization boundary (`normalize_activity_item` at write ingress, `resolve_canonical_activity` at read boundary).
+- `api/services.py`: Dashboard aggregation (`build_dashboard_data`) consuming canonical activity records from `api/db.py`.
+- `api/api_config.py`, `api/rate_limiter.py`, `api/utils.py`: Typed configuration, in-memory rate limiting, and JSON/UTC timestamp utilities.
+
+### 6.2 Versioned Migration Plan for `top_athletes` Casing (`snake_case`)
+The v1 `GET /` response currently emits `snake_case` everywhere except `top_athletes[].currentKm` and `top_athletes[].lastIncrement` (kept for backward compatibility with existing frontend/embed consumers). To unify casing without breaking live embeds:
+1. **Phase 1 — Additive Dual-Field or Opt-In `v2` Contract:** Add `current_km` and `last_increment` alongside `currentKm` and `lastIncrement` in `_format_top_athlete` (or gate behind `?api_version=2` / `Accept` header) while preserving v1 defaults.
+2. **Phase 2 — Frontend Consumer Cutover:** Update `frontend/src/utils/dashboardSafety.js` and `frontend/src/App.jsx` to prefer `current_km` / `last_increment` with a fallback to `currentKm` / `lastIncrement`, and deploy to Vercel `PRE` and `PROD`.
+3. **Phase 3 — Legacy Key Removal:** Once all embedded iframes and external consumers have migrated past the deprecation window, drop `currentKm` and `lastIncrement` from the v1 response (or promote `v2` to default).

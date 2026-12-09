@@ -132,3 +132,35 @@ def test_verify_signature_rejects_nonce_replay_and_invalid_inputs(monkeypatch):
     assert auth.verify_signature("test-key", now_ts, "   ", sig) is False
     nan_sig = hmac.new(b"test-secret", f"nan.{nonce}2".encode("utf-8"), hashlib.sha256).hexdigest()
     assert auth.verify_signature("test-key", "nan", f"{nonce}2", nan_sig) is False
+
+
+def test_auth_oauth_state_name_tokens_and_club_validation(monkeypatch):
+    import pytest
+
+    monkeypatch.setattr(api_config, "INTERVALS_CLIENT_SECRET", "")
+    monkeypatch.setattr(api_config, "API_SIGNING_SECRET", "oauth-signing-secret")
+    monkeypatch.setattr(api_config, "INTERVALS_WEBHOOK_SECRET", "")
+    monkeypatch.setattr(api_config, "ALLOWED_CLUBS", ["club_alpha"])
+
+    assert auth.validate_club_id("  club_alpha  ") == "club_alpha"
+    with pytest.raises(ValueError):
+        auth.validate_club_id("club_beta")
+    with pytest.raises(ValueError):
+        auth.validate_club_id("../evil")
+
+    state_token, nonce = auth.generate_oauth_state("club_alpha", ttl_seconds=60)
+    assert auth.verify_oauth_state(state_token) == ("club_alpha", nonce)
+    assert auth.verify_oauth_state(state_token + "x") is None
+
+    name_token = auth.generate_name_token("i_athlete_1", ttl_seconds=60)
+    assert auth.verify_name_token("i_athlete_1", name_token) is True
+    assert auth.verify_name_token("i_athlete_2", name_token) is False
+    # Cross-domain token reuse must fail
+    assert auth.verify_name_token("club_alpha", state_token) is False
+    assert auth.verify_oauth_state(name_token) is None
+
+    # Fail closed when all secrets are empty
+    monkeypatch.setattr(api_config, "API_SIGNING_SECRET", "")
+    with pytest.raises(RuntimeError):
+        auth.generate_name_token("i_athlete_1")
+    assert auth.verify_name_token("i_athlete_1", name_token) is False

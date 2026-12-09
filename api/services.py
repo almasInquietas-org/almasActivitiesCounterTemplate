@@ -116,25 +116,42 @@ def _build_dashboard_config() -> dict:
     }
 
 
-def _format_activity(act: dict, *, dist_km: Decimal | None = None, start_date: str | None = None) -> dict:
-    """Format a canonical or CLUB_ACTIVITY item into the dashboard last_activities schema."""
-    resolved_dist = dist_km if dist_km is not None else _to_decimal_km(act.get("distance_km"))
-    resolved_date = start_date if start_date is not None else normalize_utc_timestamp(act.get("start_date") or "")
-    activity_id = str(act.get("source_activity_id") or act.get("activity_id") or act.get("id") or "")
-    athlete_name = str(act.get("athlete") or "").strip() or "Unknown"
-    moving_time = act.get("moving_time_seconds")
-    if moving_time is None:
-        moving_time = act.get("moving_time", 0)
+def _format_activity(
+    act: dict,
+    *,
+    dist_km: Decimal | None = None,
+    start_date: str | None = None,
+    is_canonical: bool = False,
+) -> dict:
+    """Format a canonical activity dictionary into the dashboard last_activities schema."""
+    canonical = act if is_canonical else db.resolve_canonical_activity(act)
+    resolved_dist = dist_km if dist_km is not None else _to_decimal_km(canonical["distance_km"])
+    resolved_date = start_date if start_date is not None else canonical["start_date"]
 
     return {
-        "id": activity_id,
-        "title": str(act.get("title") or ""),
-        "athlete": athlete_name,
-        "type": str(act.get("type") or ""),
-        "sport_type": str(act.get("sport_type") or act.get("type") or ""),
+        "id": canonical["activity_id"],
+        "title": canonical["title"],
+        "athlete": canonical["athlete"] or "Unknown",
+        "type": canonical["type"],
+        "sport_type": canonical["sport_type"],
         "distance_km": float(resolved_dist),
-        "moving_time_seconds": int(moving_time or 0),
+        "moving_time_seconds": canonical["moving_time_seconds"],
         "date": resolved_date,
+    }
+
+
+def _format_top_athlete(
+    athlete_id: str,
+    athlete_name: str,
+    current_km: Decimal,
+    last_increment: Decimal,
+) -> dict:
+    """Format a leaderboard row using the v1 API contract (see README.md for snake_case migration plan)."""
+    return {
+        "athlete_id": athlete_id,
+        "athlete_name": athlete_name,
+        "currentKm": float(current_km.quantize(_TWO_PLACES, rounding=ROUND_HALF_UP)),
+        "lastIncrement": float(last_increment.quantize(_TWO_PLACES, rounding=ROUND_HALF_UP)),
     }
 
 
@@ -161,19 +178,19 @@ def _aggregate_activities(
     athletes_stats: dict[str, dict] = {}
     normalized_activities: list[dict] = []
 
-    for act in activities:
+    for raw_act in activities:
+        act = db.resolve_canonical_activity(raw_act)
         if not _matches_filters(act, criteria=effective_criteria):
             continue
 
         filtered_count += 1
-        dist_km = _to_decimal_km(act.get("distance_km"))
+        dist_km = _to_decimal_km(act["distance_km"])
         total_km += dist_km
 
-        # Athlete identification: primary key is athlete_id
-        athlete_id = str(act.get("athlete_id") or act.get("athlete") or "unknown")
-        athlete_name = str(act.get("athlete") or "").strip()
-        start_date = normalize_utc_timestamp(act.get("start_date") or "")
-        activity_id = str(act.get("source_activity_id") or act.get("activity_id") or act.get("id") or "")
+        athlete_id = act["athlete_id"]
+        athlete_name = act["athlete"]
+        start_date = act["start_date"]
+        activity_id = act["activity_id"]
         act_key = (start_date, activity_id)
 
         if athlete_id not in athletes_stats:
@@ -196,15 +213,17 @@ def _aggregate_activities(
                     stat["latest_named_key"] = act_key
                     stat["latest_name"] = athlete_name
 
-        normalized_activities.append(_format_activity(act, dist_km=dist_km, start_date=start_date))
+        normalized_activities.append(
+            _format_activity(act, dist_km=dist_km, start_date=start_date, is_canonical=True)
+        )
 
     top_athletes = [
-        {
-            "athlete_id": ath_id,
-            "athlete_name": stat["latest_name"],
-            "currentKm": float(stat["current_km"].quantize(_TWO_PLACES, rounding=ROUND_HALF_UP)),
-            "lastIncrement": float(stat["last_increment"].quantize(_TWO_PLACES, rounding=ROUND_HALF_UP)),
-        }
+        _format_top_athlete(
+            ath_id,
+            stat["latest_name"],
+            stat["current_km"],
+            stat["last_increment"],
+        )
         for ath_id, stat in athletes_stats.items()
     ]
     top_athletes.sort(key=lambda a: a["currentKm"], reverse=True)
@@ -247,12 +266,12 @@ def _build_from_materialized_summary(club_filter: str, limit: int) -> dict | Non
 
     athlete_rows = db.query_athlete_stats_by_club(club_filter)
     top_athletes = [
-        {
-            "athlete_id": str(row.get("athlete_id") or "unknown"),
-            "athlete_name": str(row.get("latest_name") or "Unknown").strip() or "Unknown",
-            "currentKm": float(_to_decimal_km(row.get("current_km"))),
-            "lastIncrement": float(_to_decimal_km(row.get("last_increment"))),
-        }
+        _format_top_athlete(
+            str(row.get("athlete_id") or "unknown"),
+            str(row.get("latest_name") or "Unknown").strip() or "Unknown",
+            _to_decimal_km(row.get("current_km")),
+            _to_decimal_km(row.get("last_increment")),
+        )
         for row in athlete_rows
     ]
     top_athletes.sort(key=lambda a: a["currentKm"], reverse=True)

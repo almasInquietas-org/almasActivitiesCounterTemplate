@@ -493,3 +493,101 @@ def test_query_activities_by_club_filters_dates_and_limits_descending(dynamodb_m
 
     club_b = db.query_activities_by_club("club_b")
     assert [row["source_activity_id"] for row in club_b] == ["a2"]
+
+
+def test_normalize_activity_item_canonical_schema_and_aliases():
+    from decimal import Decimal
+
+    from_intervals = db.normalize_activity_item(
+        activity={
+            "id": 9001,
+            "name": "Evening Gravel",
+            "type": "GravelRide",
+            "distance": 15250,
+            "moving_time": 2700,
+            "total_elevation_gain": 310,
+            "start_date_local": "2026-10-27T18:00:00",
+        },
+        athlete_id="ath_9",
+        athlete_name="Clara",
+        clubs=["club_a", "club_a", " club_b ", ""],
+    )
+    assert from_intervals["activity_id"] == "9001"
+    assert from_intervals["title"] == "Evening Gravel"
+    assert from_intervals["sport_type"] == "GravelRide"
+    assert from_intervals["distance_km"] == Decimal("15.25")
+    assert from_intervals["moving_time_seconds"] == 2700
+    assert from_intervals["total_elevation_gain"] == Decimal("310.0")
+    assert from_intervals["start_date"] == "2026-10-27T18:00:00Z"
+    assert from_intervals["clubs"] == ["club_a", "club_b"]
+    assert from_intervals["item_type"] == db.ITEM_TYPE_ACTIVITY
+    assert from_intervals["gsi_pk"] == "CLUB#__ALL__"
+    assert from_intervals["gsi_sk"] == "2026-10-27T18:00:00Z#9001"
+
+    from_canonical = db.normalize_activity_item(
+        activity={
+            "activity_id": "act_canon_1",
+            "title": "Canonical Run",
+            "type": "Run",
+            "sport_type": "TrailRun",
+            "distance_km": Decimal("10.50"),
+            "moving_time_seconds": 3000,
+            "start_date": "2026-10-28T09:00:00+02:00",
+        },
+        athlete_id="ath_10",
+        athlete_name="Marco",
+        clubs=["club_a"],
+    )
+    assert from_canonical["activity_id"] == "act_canon_1"
+    assert from_canonical["distance_km"] == Decimal("10.50")
+    assert from_canonical["moving_time_seconds"] == 3000
+    assert from_canonical["start_date"] == "2026-10-28T07:00:00Z"
+
+    with pytest.raises(ValueError):
+        db.normalize_activity_item({"name": "No ID"}, "ath_1", "Marco", [])
+    with pytest.raises(ValueError):
+        db.normalize_activity_item({"id": "bad_dist", "distance": -50}, "ath_1", "Marco", [])
+
+
+def test_resolve_canonical_activity_unifies_projections_and_legacy_items():
+    from decimal import Decimal
+
+    resolved_projection = db.resolve_canonical_activity({
+        "activity_id": "CLUB#club_a#ACT#act_77",
+        "source_activity_id": "act_77",
+        "athlete_id": "ath_7",
+        "athlete": " Elena ",
+        "clubs": ["club_a"],
+        "title": "Club Ride",
+        "type": "Ride",
+        "distance_km": Decimal("42.00"),
+        "moving_time_seconds": 5400,
+        "start_date": "2026-10-28T10:00:00Z",
+    })
+    assert resolved_projection == {
+        "activity_id": "act_77",
+        "athlete_id": "ath_7",
+        "athlete": "Elena",
+        "clubs": ["club_a"],
+        "title": "Club Ride",
+        "type": "Ride",
+        "sport_type": "Ride",
+        "distance_km": Decimal("42.00"),
+        "moving_time_seconds": 5400,
+        "start_date": "2026-10-28T10:00:00Z",
+    }
+
+    resolved_legacy = db.resolve_canonical_activity({
+        "id": "legacy_1",
+        "athlete": "Legacy Runner",
+        "name": "Old Format Run",
+        "type": "Run",
+        "distance_km": Decimal("8.00"),
+        "moving_time": 2400,
+        "start_date_local": "2026-10-28T08:30:00",
+    })
+    assert resolved_legacy["activity_id"] == "legacy_1"
+    assert resolved_legacy["athlete_id"] == "Legacy Runner"
+    assert resolved_legacy["title"] == "Old Format Run"
+    assert resolved_legacy["moving_time_seconds"] == 2400
+    assert resolved_legacy["start_date"] == "2026-10-28T08:30:00Z"
